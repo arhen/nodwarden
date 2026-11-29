@@ -9,8 +9,7 @@
 # NodWarden
 
 NodWarden lets AI agents use credentials from your Bitwarden vault without ever getting the vault.
-Each request appears in your MacBook's notch, shows exactly which secret is being asked for and who
-is asking, and is released only after you approve it with Touch ID.
+Review vault, SSH and Git signing requests in your MacBook’s notch, or approve them on a paired iPhone or iPad with [NodWarden Mobile](#approve-from-an-iphone-or-ipad). The Mac keeps the vault session and SSH keys; the mobile device signs approval decisions, not Git commits.
 
 NodWarden is a macOS front end for [Bitwarden Agent Access](https://github.com/bitwarden/agent-access).
 Agents use the standard `aac` client; NodWarden replaces the listener on your Mac.
@@ -47,7 +46,7 @@ type into that terminal can approve for you.
 
 ## What NodWarden does
 
-**One secret per request. You see exactly what it is. Only your finger releases it.**
+**Approve one request at a time, or explicitly allow a limited window.**
 
 - The agent asks for one item (`aac run --domain github.com …`), never the vault.
 - The notch grows open and shows the item's own name, the username, whether a current 2FA code comes with it,
@@ -73,9 +72,19 @@ Host *
   IdentityAgent "~/.nodwarden/ssh-agent.sock"
 ```
 
-For signed commits, set `gpg.format = ssh` and `gpg.ssh.program = ssh-keygen` in git; signing then
-goes through the same agent. Keys load when the vault unlocks and are wiped from memory when it locks.
+For signed commits, set `gpg.format = ssh`, configure `user.signingkey` with the SSH **public** key, and export `SSH_AUTH_SOCK="$HOME/.nodwarden/ssh-agent.sock"` in the environment running Git. OpenSSH’s `IdentityAgent` setting alone does not route `ssh-keygen` through NodWarden. Keys load when the vault unlocks and are wiped from memory when it locks.
 Turn off Bitwarden Desktop's own SSH agent so only one agent holds your keys.
+
+### Approve from an iPhone or iPad
+
+**NodWarden Mobile** is an optional, foreground-only companion for iOS/iPadOS 17+. [Build the app and set up the private HTTPS relay](mobile/README.md). With the Mac awake and NodWarden unlocked:
+
+1. **Pair once per Mac app session.** In the Mac notch, open **⚙ → Mobile → Add device**. Select the private relay, choose **Show pairing QR**, and confirm with Mac Touch ID. On the iPhone or iPad, scan the QR and confirm the relay address. Type the **five groups shown on the mobile device** into the Mac and confirm there with Touch ID. An Agent Access token does not pair an approver.
+2. **Make a request.** Leave **Requests** open on the mobile device. For example, run `git commit -S` with the NodWarden SSH socket configured. The notch and the paired device show the same pending request. If an existing Git signing window covers it, no new approval is needed.
+3. **Approve or deny.** With **Start biometrics automatically** on, an eligible new request can open Touch ID after two seconds on screen. This approves **once only**. If **Hide names in requests** is on, automatic prompting also needs the separate **Start Touch ID with names hidden** opt-in; the biometric sheet then shows scope, not request details. Cancel to review and retry manually. Face ID and timed approvals require a tap. **Deny request** needs no biometric.
+4. **Check the result.** The Mac checks that the request is still waiting, then performs the operation. For Git, `git verify-commit HEAD` checks the signature when Git has a trusted allowed-signers file configured. Mobile **History**, if enabled, shows approvals from this device confirmed by the Mac—not subsequent uses of a window. A verified Git signature alone doesn’t tell you which device approved it.
+
+**“Mac unreachable”?** Check the network before forgetting the pairing. For Tailscale Serve, connect both devices to the same tailnet and check that the private HTTPS route still forwards to the running relay; the local relay can be healthy while the route is gone. Restore the **same address** and use **Requests → ⋯ → Check now**. USB installation does not provide network access. If NodWarden **quit or restarted** on the Mac, its in-memory pairing is gone: forget the old Mac on mobile and scan a fresh QR. There is no background wake or lock-screen approval.
 
 ## How it works
 
@@ -98,6 +107,7 @@ sequenceDiagram
     participant C as aac-core
     participant V as Bitwarden vault (bw)
     participant N as NodWarden (notch)
+    participant M as NodWarden Mobile (optional)
     actor U as You
 
     A->>R: request "github.com"
@@ -105,8 +115,16 @@ sequenceDiagram
     C->>V: bw get item github.com (session via stdin)
     V-->>C: name, username, URL (password discarded)
     C->>N: item name, username, 2FA?, device (no secret)
-    N->>U: island opens
-    U->>N: Allow + Touch ID
+    alt Approve in the notch
+        N->>U: notch opens
+        U->>N: Allow once + Touch ID
+    else Approve on the paired device
+        M->>N: foreground poll via private mobile relay
+        N-->>M: encrypted offer with ticket, scope and deadline
+        U->>M: Allow once + device biometrics
+        M->>N: signed decision via mobile relay
+        N->>N: verify signature, scope and live request
+    end
     N->>C: approve (private stdin pipe)
     C->>V: now fetch the secret (and a fresh 2FA code)
     C->>R: the one credential
@@ -144,7 +162,8 @@ flowchart LR
         C -- "session through bw's stdin" --> BW
         N -- "Touch ID unlock (bw or bwbio)" --> D
     end
-    AAC <-- "E2E Noise tunnel via relay" --> C
+    AAC <-- "E2E Noise tunnel via Agent Access relay" --> C
+    M["NodWarden Mobile"] <-- "Encrypted offers and decisions via private mobile relay" --> N
 ```
 
 </details>
@@ -161,7 +180,7 @@ flowchart LR
 | A host you reached with `ssh -A` uses your agent | The request is shown as forwarded from that host, needs Touch ID every time, and no Allow window applies to it. |
 | Agent reuses your "Allow 10m" | A window covers one key, the shell or agent session it was opened from, and one purpose: logins to one verified host, or git commit signing (the `git` namespace only). Another terminal tab, another agent, another host, another purpose or a forwarded request asks again. A program you start from that same shell or agent while the window is open can use it. |
 | A fake `bw` or `node` planted on PATH | Tools are resolved to absolute paths at start. A path that another user could change is refused (administrators excepted: they can already use `sudo`). Both binaries run with hardened runtime. |
-| A new device tries to pair | Only your reusable PSK is accepted. Rendezvous pairing is refused. |
+| A new Agent Access client tries to pair | Only your reusable PSK is accepted. Rendezvous pairing is refused. Mobile approvers use a separate QR, device comparison code and Mac Touch ID. |
 | You walk away | Requests time out after 110 s. Sleep, screen lock, switching to another user, or 15 minutes without keyboard or mouse input locks NodWarden: keys and approval windows are cleared and `bw lock` runs. An "Allow 60m" window ends at the idle lock. |
 
 `aac-core` is a headless Agent Access listener built on Bitwarden's `ap-client`, pinned to the
@@ -183,6 +202,8 @@ same commit as `aac` 0.11.0. It uses the same `~/.access-protocol` pairing files
   NodWarden tries official `bw` first, then `bwbio`.
 - [`aac`](https://github.com/bitwarden/agent-access) 0.11.0 on the agent side, paired with a reusable PSK.
 - Rust and Xcode command line tools to build.
+
+For the optional companion, see the [mobile build and relay instructions](mobile/README.md). The [interactive walkthrough](docs/approver-preview.html) uses fictional requests, not a real vault.
 
 ## Build
 
@@ -208,14 +229,16 @@ aac run --id <vault-item-uuid> --env DB_PASS=password -- ./deploy.sh
 When more than one vault item matches a domain, the request is denied. Use `--id`.
 Don't use `aac connect --output json` for real secrets: it prints them to stdout.
 
-**Pairing token.** On first run, NodWarden shows a reusable token in the status panel (click the
-island); Copy keeps it on this Mac only. The relay must be reachable to make a token.
+**Pairing token.** In Agents, choose New token while the relay is reachable. Copy keeps it on this
+Mac only; NodWarden clears it after one minute unless the clipboard has changed.
 
-**Agents.** Click the island, then ⚙. It lists paired devices and tokens, with when each token was
-last used and by which device (recorded by NodWarden from 0.0.2 on). From there you can make a
-named token, rename a device or token, remove one, or revoke everything. Removing takes Touch ID.
+**Agents.** Creating, renaming, removing and unblocking require Touch ID. Removing a device blocks
+that identity, not its reusable token. NodWarden cannot prove which device used which token. Delete
+the token separately (or revoke everything) to prevent pairing under a new identity.
 Agent connections drop for a couple of seconds while the list is applied; the vault and the SSH
 agent stay as they are.
+
+**Mobile.** ⚙ → Mobile pairs an iPhone or iPad to approve this Mac’s requests. Agent tokens do not grant approval rights.
 
 **History.** Click the island, then ⚙ → History: what was asked, by which program or device, and
 what happened (allowed, auto, denied, timed out). It is kept in memory only and cleared when NodWarden
@@ -227,8 +250,7 @@ history, idle lock (Never to 1 hour), locking on sleep, offering Allow-for-N-min
 by itself, the sound, opening the panel on hover, working from the offline copy, and opening at login. No setting can skip Touch
 ID: at most it hides more or asks more often.
 
-**Without the relay.** The SSH agent and unlock work offline; only agent credential requests need the
-relay.
+**Without a relay.** Mac-local SSH signing and vault unlock do not need a relay. Agent credential requests need the Agent Access relay; mobile approval needs its separate private HTTPS relay.
 
 **Without your vault server.** NodWarden unlocks from the copy of the vault on this Mac, so SSH keys
 and secrets keep working. The panel marks it as an offline copy, and NodWarden keeps trying the server
@@ -242,10 +264,8 @@ by itself (and right away when the network comes back) until a sync goes through
 ### What NodWarden guarantees
 
 - An agent never receives your vault or a vault session, only the one item you approved.
-- Nothing is released without Touch ID, except inside an Allow window that you opened with Touch ID.
-  Nothing but NodWarden can approve.
-- You see the item's own name, username and requesting device before you decide. For SSH: the verified
-  host, the purpose, and the program asking.
+- A new approval requires Mac Touch ID or a biometric signature from the paired mobile device. Only an explicitly approved, eligible Allow window can cover later requests without another prompt.
+- You can review the item and requester, or choose to mask names. SSH requests show the purpose and verified host when available; forwarded requests cannot identify the remote program.
 - Secrets go into the agent's child process environment, never to NodWarden's stdout or logs.
 - Locking (button, sleep, screen lock, user switch, idle, or a locked vault) clears keys and approval
   windows and runs `bw lock`. If the app crashes or is force-quit, the core still runs `bw lock` before
@@ -297,7 +317,7 @@ approving, and one touch gives a full session. NodWarden releases one item, and 
 
 **Why Touch ID on Allow?**
 A script can click a button, or even type your password. It can't touch the sensor. NodWarden accepts only
-Touch ID (no password, no Apple Watch), so with the lid closed and no Touch ID keyboard, nothing can be approved.
+Touch ID on the Mac (no password or Apple Watch fallback). A paired mobile device can approve while the Mac is awake and NodWarden remains unlocked; it cannot wake the Mac or unlock its vault.
 
 **Why a relay?**
 Agent Access uses one, so agents can run on other machines. It's end-to-end encrypted, so it can't read your secrets,
@@ -307,13 +327,12 @@ but it does see connection metadata.
 It works with both bitwarden.com and Vaultwarden. 1Password isn't supported; its CLI has its own approval prompt.
 
 **Is it secure?**
-For everything that goes through it, yes: agents get one approved item, never the vault or its session, and
-only your finger releases it. It can't control what any program running as your own user can already do,
+This is alpha software, not an independent security certification. Agents receive one approved item, not the vault or its session. The mobile companion signs the exact request and scope; the Mac remains responsible for checking both before release. It can't control what any program running as your own user can already do,
 like triggering Bitwarden Desktop's Touch ID unlock. Run agents as a separate macOS user to rule that out.
 See [Security model](#security-model).
 
 **Does it phone home?**
-No. NodWarden makes no network requests of its own. `aac-core` talks only to the Agent Access relay,
+Mobile approval contacts the HTTPS relay you select. Without mobile enrollment the Mac UI does not poll that relay. `aac-core` talks to the Agent Access relay,
 and `bw` talks to your Bitwarden server as it always does.
 Item icons are drawn locally from the name's first letter.
 
@@ -322,7 +341,7 @@ Item icons are drawn locally from the name's first letter.
 
 ## License
 
-Apache-2.0. `core/src/storage/*` is copied unmodified from
+Apache-2.0. `core/src/storage/*` includes modified code from
 [bitwarden/agent-access](https://github.com/bitwarden/agent-access) (Apache-2.0, © Bitwarden Inc.).
 NodWarden is not affiliated with or endorsed by Bitwarden.
 

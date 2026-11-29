@@ -1,5 +1,6 @@
 // Copied from bitwarden/agent-access v0.11.0 (crates/ap-cli/src/storage), Apache-2.0.
-// Copyright Bitwarden Inc. Unmodified.
+// Copyright Bitwarden Inc. Modified by NodWarden (see mod.rs): the key file is written
+// private and in one step, and read only as a regular file of this user.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use ap_client::{ClientError, IdentityProvider};
 use ap_proxy_protocol::{IdentityFingerprint, IdentityKeyPair};
 use async_trait::async_trait;
 use tracing::debug;
+use zeroize::Zeroize;
 
 /// Manages persistent storage identity key pairs to a file
 pub struct FileIdentityStorage {
@@ -27,7 +29,9 @@ impl FileIdentityStorage {
     pub fn load_or_generate(storage_name: &str) -> Result<Self, ClientError> {
         let storage_path = Self::default_storage_path(storage_name)?;
 
-        let keypair = if storage_path.exists() {
+        // `symlink_metadata`, not `exists`: a dangling symlink is refused, not replaced by a
+        // new identity (NodWarden).
+        let keypair = if fs::symlink_metadata(&storage_path).is_ok() {
             debug!("Loading existing identity from {:?}", storage_path);
             Self::load_from_file(&storage_path)?
         } else {
@@ -91,11 +95,18 @@ impl FileIdentityStorage {
 
     /// Load keypair from file
     fn load_from_file(path: &Path) -> Result<IdentityKeyPair, ClientError> {
-        let cose_bytes = fs::read(path).map_err(|e| {
-            ClientError::IdentityStorageFailed(format!("Failed to read identity file: {e}"))
-        })?;
+        let mut cose_bytes: Vec<u8> = super::read_private(path)
+            .map_err(|e| {
+                ClientError::IdentityStorageFailed(format!(
+                    "Failed to read identity file: {}",
+                    e.kind()
+                ))
+            })?
+            .to_vec();
         debug!("Loaded identity seed from file");
-        IdentityKeyPair::from_cose(&cose_bytes).map_err(|_| {
+        let keypair = IdentityKeyPair::from_cose(&cose_bytes);
+        cose_bytes.zeroize();
+        keypair.map_err(|_| {
             ClientError::IdentityStorageFailed("Failed to parse identity from seed".to_string())
         })
     }
@@ -104,8 +115,11 @@ impl FileIdentityStorage {
     fn save_to_file(path: &Path, keypair: &IdentityKeyPair) -> Result<(), ClientError> {
         let cose_bytes = keypair.to_cose();
 
-        fs::write(path, cose_bytes).map_err(|e| {
-            ClientError::IdentityStorageFailed(format!("Failed to write identity file: {e}"))
+        super::write_private(path, cose_bytes).map_err(|e| {
+            ClientError::IdentityStorageFailed(format!(
+                "Failed to write identity file: {}",
+                e.kind()
+            ))
         })?;
 
         debug!("Saved identity seed to file");

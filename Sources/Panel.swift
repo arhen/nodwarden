@@ -5,7 +5,7 @@ import SwiftUI
 // MARK: - Status panel: home, Agents, new token. Everything stays inside the notch.
 
 enum Page: Equatable {
-    case home, agents, history, settings, newToken
+    case home, agents, history, settings, approver, newToken
     case confirm(Removal)
     case rename(Agent, device: Bool)
 }
@@ -60,15 +60,7 @@ extension Core {
     }
 }
 
-/// The text field needs keyboard focus, which a nonactivating panel only gets once it's key.
-/// Giving it back (out and in again) matters: a key panel that folded away would keep
-/// taking your typing.
-@MainActor func islandPanel() -> NSWindow? { NSApp.windows.first { $0 is IslandPanel } }
-@MainActor func releaseKeyboard() {
-    guard let p = islandPanel(), p.isKeyWindow else { return }
-    p.orderOut(nil)
-    p.orderFrontRegardless()
-}
+@MainActor func islandPanel() -> IslandPanel? { NSApp?.windows.compactMap { $0 as? IslandPanel }.first }
 
 struct PanelView: View {
     @ObservedObject var core: Core
@@ -77,14 +69,18 @@ struct PanelView: View {
     @Binding var page: Page
     /// Snapshot rendering: draw scrolling lists flat.
     var flat = false
+    var mobilePreview: MobileStep?
     @State private var name = ""
     @State private var createdName: String?
     @State private var creating = false
     @State private var removing = false
-    /// The live Touch ID prompt for a removal; cancelled when you leave the confirm card.
+    /// The live Touch ID prompt for a removal, a new token or a rename; cancelled when you leave
+    /// the page that asked, and on every lock.
     @State private var prompt: LAContext?
+    /// The page that raised `prompt`. A page that goes away late (its closing animation) cancels
+    /// only its own prompt, never one a newer page has opened since.
+    @State private var promptPage: Page?
     @State private var problem: String?
-    @FocusState private var nameFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var key: String {
@@ -93,6 +89,7 @@ struct PanelView: View {
         case .home: return "home"
         case .agents: return "agents"
         case .history: return "history"
+        case .approver: return "approver"
         case .settings: return "settings"
         case .newToken: return "new"
         case .confirm: return "confirm"
@@ -101,7 +98,8 @@ struct PanelView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
+        VStack(alignment: .leading, spacing: 14) {
+            if core.token == nil, [.agents, .approver, .history, .settings].contains(page) { tabsHeader }
             Group {
                 if core.token != nil {
                     tokenCreated
@@ -110,7 +108,8 @@ struct PanelView: View {
                     case .home: home
                     case .agents: agents
                     case .history: historyPage
-                    case .settings: VStack(alignment: .leading, spacing: 14) { tabsHeader; SettingsPage(core: core, scrolls: !flat) }
+                    case .settings: SettingsPage(core: core, scrolls: !flat)
+                    case .approver: ApproverPane(core: core, preview: mobilePreview)
                     case .newToken: newToken
                     case .confirm(let r): confirm(r)
                     case .rename(let a, let device): rename(a, device: device)
@@ -123,14 +122,51 @@ struct PanelView: View {
         .animation(reduceMotion ? .easeOut(duration: 0.15) : springSwap, value: key)
         .onChange(of: core.token) { _, t in if t != nil { creating = false } }
         .onChange(of: core.notice) { _, n in if n != nil { creating = false } }
+        // A lock (idle, sleep, screen, another user): nothing stays waiting for a finger.
+        .onChange(of: core.promptEpoch) { _, _ in cancelAuthorization() }
     }
 
     func go(_ p: Page) {
-        prompt?.invalidate()
-        prompt = nil
-        removing = false
+        guard page != p else { return }
+        islandPanel()?.endFieldEditing()
+        cancelAuthorization()
         problem = nil
         page = p
+    }
+
+    /// Ends the waiting Touch ID prompt, if any. Its late answer is ignored: it no longer is `prompt`.
+    func cancelAuthorization() {
+        prompt?.invalidate()
+        prompt = nil
+        promptPage = nil
+        removing = false
+    }
+
+    /// A page went away without `go` (the island folded, a request took its place): its prompt
+    /// goes with it.
+    func left(_ p: Page) {
+        if promptPage == p { cancelAuthorization() }
+    }
+
+    /// Touch ID before a change to who can pair (a new token, a rename), like a removal. What is
+    /// being authorised is fixed by the caller before the prompt opens; `then` runs only if this
+    /// exact prompt is still the live one when the sensor answers.
+    func authorize(_ reason: String, retry: String, then action: @escaping () -> Void) {
+        guard prompt == nil else { return }
+        problem = nil
+        let ctx = LAContext()
+        prompt = ctx
+        promptPage = page
+        confirmManagement(ctx, reason) { ok, why in
+            guard prompt === ctx else { return }
+            prompt = nil
+            promptPage = nil
+            guard ok else {
+                problem = why ?? "Touch ID was cancelled. \(retry)"
+                return
+            }
+            action()
+        }
     }
 
     // MARK: home
@@ -168,7 +204,7 @@ struct PanelView: View {
                     .help(core.stale ? "Working from the copy on this Mac. NodWarden keeps trying the vault server." : "")
                 }
                 Spacer(minLength: 0)
-                IconButton(symbol: "gearshape.fill", label: "Agents") { go(.agents) }
+                IconButton(symbol: "gearshape.fill", label: "Manage NodWarden") { go(.agents) }
                 if core.state == .unlocked {
                     IconButton(symbol: "lock.fill", label: "Lock") { core.lock() }
                         .transition(.blurSwap())
@@ -248,10 +284,16 @@ struct PanelView: View {
             Card {
                 ForEach(Array(groups.enumerated()), id: \.element.id) { i, g in
                     if i > 0 { RowDivider() }
-                    Row(symbol: symbol(g.kind), title: g.title, sub: g.sub, count: g.ids.count, hidden: Settings.shared.maskLists && (g.kind == "login" || g.kind == "secret")) {
+                    // Every title NodWarden didn't word itself is hidden, and every value on the
+                    // second line (key, program, device). The End button's tooltip and its
+                    // VoiceOver label say no more than the row does.
+                    let hidden = Settings.shared.maskLists && !Display.genericTitles.contains(g.title)
+                    let what = Display.line(g.title)
+                    Row(symbol: symbol(g.kind), title: g.title, sub: g.sub, count: g.ids.count, hidden: hidden,
+                        hiddenSub: Settings.shared.maskLists) {
                         HStack(spacing: 8) {
                             TimeRing(until: g.until, total: g.total)
-                            XButton(label: "End \(g.title)") { core.endWindows(g.ids) }
+                            XButton(label: "End \(hidden ? Display.hint(what) : what)") { core.endWindows(g.ids) }
                         }
                     }
                     .transition(.blurSwap())
@@ -285,7 +327,6 @@ struct PanelView: View {
 
     var agents: some View {
         VStack(alignment: .leading, spacing: 14) {
-            tabsHeader
             if core.paired.isEmpty && core.tokens.isEmpty {
                 HStack {
                     Text("No agents yet. Make a token and give it to one.")
@@ -318,7 +359,7 @@ struct PanelView: View {
                     Card {
                         ForEach(Array(core.tokens.enumerated()), id: \.element.id) { i, t in
                             if i > 0 { RowDivider() }
-                            Row(symbol: "key.horizontal.fill", title: t.label, sub: tokenUse(t)) {
+                            Row(symbol: "key.horizontal.fill", title: t.label, sub: "Created \(day(t.since)) · usage not tracked") {
                                 HStack(spacing: 6) {
                                     EditButton(label: "Rename \(t.label)") { name = t.name ?? ""; go(.rename(t, device: false)) }
                                     XButton(label: "Delete \(t.label)") { go(.confirm(.token(t))) }
@@ -328,41 +369,36 @@ struct PanelView: View {
                     }
                 }
             }
-            if !core.paired.isEmpty || !core.tokens.isEmpty {
+            if !core.blockedDevices.isEmpty {
+                SectionLabel(text: "Blocked identities") { EmptyView() }
+                Card {
+                    ForEach(core.blockedDevices) { a in
+                        Row(symbol: "hand.raised", title: a.label, sub: "Blocked since \(day(a.since))") {
+                            AddLink(title: "Unblock") {
+                                authorize("let \(a.label) pair again", retry: "Try Unblock again.") { core.unblock(a.id) }
+                            }
+                        }
+                    }
+                }
+            }
+            if !core.paired.isEmpty || !core.tokens.isEmpty || !core.blockedDevices.isEmpty || core.notice?.id == "pairings_failed" {
                 DangerLink(title: "Revoke everything", help: "Remove every agent and token") { go(.confirm(.all)) }
             }
         }
         .onAppear { core.loadAgents() }
     }
 
-    /// Use is recorded from this version on; older use is unknown, not "never".
-    func tokenUse(_ t: Agent) -> String {
-        guard let last = t.seen else { return "Created \(day(t.since)) · no use recorded" }
-        let f = RelativeDateTimeFormatter()
-        f.unitsStyle = .short
-        let when = Date().timeIntervalSince(last) < 120 ? "just now" : f.localizedString(for: last, relativeTo: Date())
-        return "Last used \(when)" + (t.usedBy.map { " · by \($0)" } ?? "")
-    }
-
     var newTokenLink: some View {
-        Button { name = ""; go(.newToken) } label: {
-            Label("New token", systemImage: "plus").labelStyle(.titleAndIcon)
-        }
-        .buttonStyle(.plain)
-        .font(.system(size: 11.5, weight: .semibold))
-        .foregroundStyle(.white.opacity(0.8))
+        AddLink(title: "New token") { name = ""; go(.newToken) }
     }
 
-    /// ‹ back on the left, the Agents | History switch on the right.
     var tabsHeader: some View {
-        HStack(spacing: 10) {
+        let tabs: [(String, Page)] = [("Agents", .agents), ("Mobile", .approver), ("History", .history), ("Settings", .settings)]
+        return HStack(spacing: 10) {
             IconButton(symbol: "chevron.left", label: "Back") { go(.home) }
             Spacer(minLength: 0)
-            Segmented(options: ["Agents", "History", "Settings"],
-                      selected: page == .history ? 1 : page == .settings ? 2 : 0) { i in
-                go([Page.agents, .history, .settings][i])
-            }
-            .frame(width: 270)
+            Segmented(options: tabs.map { $0.0 }, selected: tabs.firstIndex { $0.1 == page } ?? 0) { go(tabs[$0].1) }
+                .frame(maxWidth: 336)
         }
     }
 
@@ -372,7 +408,6 @@ struct PanelView: View {
 
     var historyPage: some View {
         VStack(alignment: .leading, spacing: 14) {
-            tabsHeader
             if core.history.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "clock.arrow.circlepath").font(.system(size: 20, weight: .semibold))
@@ -424,11 +459,20 @@ struct PanelView: View {
                     Card {
                         ForEach(Array(items.enumerated()), id: \.element.id) { i, h in
                             if i > 0 { RowDivider() }
+                            // The second line is hidden for every kind: a key name, a program, the
+                            // host a request was forwarded from, a device's name or the id it
+                            // stands in for are all as telling as the title.
                             Row(symbol: symbol(h.kind), title: h.title, sub: h.sub,
-                                hidden: Settings.shared.maskLists && (h.kind == "login" || h.kind == "secret"),
-                                hiddenSub: Settings.shared.maskLists && h.kind == "secret") {
+                                hidden: Settings.shared.maskLists && !Display.genericTitles.contains(h.title),
+                                hiddenSub: Settings.shared.maskLists) {
                                 VStack(alignment: .trailing, spacing: 3) {
-                                    ResultBadge(result: h.result, count: h.count)
+                                    HStack(spacing: 4) {
+                                        if h.mobile {
+                                            Image(systemName: "ipad.and.iphone").font(.caption2)
+                                                .help("Decision from mobile").accessibilityLabel("From mobile")
+                                        }
+                                        ResultBadge(result: h.result, count: h.count)
+                                    }
                                     Text(h.at, format: .dateTime.hour().minute())
                                         .font(.system(size: 10.5).monospacedDigit()).foregroundStyle(.white.opacity(0.4))
                                 }
@@ -459,14 +503,14 @@ struct PanelView: View {
     func confirmText(_ r: Removal) -> (symbol: String, title: String, detail: String, reason: String) {
         switch r {
         case .device(let a):
+            // Which token a device paired with isn't proven (the core only notes which one a
+            // connection named), so this never promises that the token goes too.
             return ("desktopcomputer", "Remove “\(a.label)”?",
-                    a.name == nil
-                        ? "Forgets this device now. It has no name, so its token can't be found; revoke everything to be sure."
-                        : "It loses access now and needs a new token to come back.",
+                    "Blocks this device identity. Its tokens are not deleted. Delete any token it holds, or revoke everything, to stop it pairing with a new identity.",
                     "remove the agent \(a.label)")
         case .token(let t):
             return ("key.horizontal.fill", "Delete token “\(t.label)”?",
-                    "No new device can pair with it. Devices already paired stay.",
+                    "Deletes only this token. Device identities are not removed.",
                     "delete the agent token \(t.label)")
         case .all:
             return ("exclamationmark.triangle.fill", "Revoke everything?",
@@ -511,20 +555,22 @@ struct PanelView: View {
         }
         // Touch ID starts by itself, like a request; Remove asks again after a cancel.
         .onAppear { remove(r, reason: t.reason) }
-        .onDisappear { prompt?.invalidate(); prompt = nil; removing = false }
+        .onDisappear { left(.confirm(r)) }
     }
 
     /// Removing access needs Touch ID, like releasing it.
     func remove(_ r: Removal, reason: String) {
-        guard !removing else { return }
+        guard !removing, prompt == nil else { return }
         removing = true
         problem = nil
         let ctx = LAContext()
         prompt = ctx
-        confirmPresence(ctx, reason) { ok, why in
+        promptPage = .confirm(r)
+        confirmManagement(ctx, reason) { ok, why in
             // A prompt cancelled by leaving the card answers late; ignore it.
             guard prompt === ctx else { return }
             prompt = nil
+            promptPage = nil
             removing = false
             guard ok else {
                 problem = why ?? "Touch ID was cancelled. Click Remove to try again."
@@ -541,39 +587,45 @@ struct PanelView: View {
 
     // MARK: rename
 
-    /// Same field as a new token. Renaming takes no Touch ID, like naming one. A device's
-    /// token gets the new name too, so it stays the same after the next pairing.
+    /// Same field as a new token. Renaming takes Touch ID: the name is what tells you who is
+    /// asking, in every request and prompt, so a program that can click must not be able to
+    /// change it. A device's token gets the new name too, so it stays the same after the next pairing.
     func rename(_ a: Agent, device: Bool) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             subHeader(device ? "Rename device" : "Rename token", "Now: \(a.label)", back: .agents)
-            nameField(button: "Save") {
-                core.rename(a, device: device, to: name.trimmingCharacters(in: .whitespaces))
-                go(.agents)
-            }
+            nameField(button: "Save", busy: prompt != nil) { saveName(a, device: device) }
+            problemLine
+        }
+        .onDisappear { left(.rename(a, device: device)) }
+    }
+
+    func saveName(_ a: Agent, device: Bool) {
+        // Fixed now: what the prompt names is what gets saved, whatever is typed meanwhile.
+        let n = Display.field(name, limit: 40)
+        let what = device ? "agent" : "agent token"
+        authorize(n.isEmpty ? "remove the name of the \(what) \(a.label)" : "rename the \(what) \(a.label) to \(n)",
+                  retry: "Click Save to try again.") {
+            core.rename(a, device: device, to: n)
+            go(.agents)
+        }
+    }
+
+    /// Why Touch ID didn't go through on this page, until the next try.
+    @ViewBuilder var problemLine: some View {
+        if let problem {
+            Text(problem).font(.system(size: 11)).foregroundStyle(.orange.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
         }
     }
 
     func nameField(button: String, busy: Bool = false, action: @escaping () -> Void) -> some View {
-        HStack(spacing: 8) {
-            TextField("e.g. laptop-claude", text: $name)
-                .textFieldStyle(.plain)
-                .font(.system(size: 13))
-                .focused($nameFocused)
-                .onSubmit(action)
-                .padding(.horizontal, 12)
-                .frame(height: 36)
-                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(.white.opacity(nameFocused ? 0.3 : 0.12), lineWidth: 1))
+        NotchInputRow(placeholder: "e.g. laptop-claude", text: $name, submit: action) {
             Button(button, action: action)
                 .buttonStyle(Pill(.primary, height: 36))
                 .disabled(busy)
         }
-        .onAppear {
-            islandPanel()?.makeKey()
-            DispatchQueue.main.async { nameFocused = true }
-        }
-        .onDisappear { releaseKeyboard() }
+
     }
 
     // MARK: new token
@@ -581,20 +633,27 @@ struct PanelView: View {
     var newToken: some View {
         VStack(alignment: .leading, spacing: 14) {
             subHeader("New agent token", "Give it a name you'll recognise in requests", back: .agents)
-            nameField(button: creating ? "Creating…" : "Create", busy: creating, action: create)
+            nameField(button: creating ? "Creating…" : "Create", busy: creating || prompt != nil, action: create)
+            problemLine
             if core.relayNote != nil {
                 Label("Waiting for the Agent Access relay", systemImage: "antenna.radiowaves.left.and.right.slash")
                     .font(.system(size: 11)).foregroundStyle(.white.opacity(0.5))
             }
         }
+        .onDisappear { left(.newToken) }
     }
 
+    /// A token lets a device pair and ask for secrets: making one takes Touch ID, like removing one.
     func create() {
         guard !creating else { return }
-        let n = name.trimmingCharacters(in: .whitespaces)
-        createdName = n.isEmpty ? nil : n
-        creating = true
-        core.newToken(name: n)
+        // Fixed now: the prompt names the token that will be made.
+        let n = Display.field(name, limit: 40)
+        authorize(n.isEmpty ? "make a new agent token" : "make the agent token \(n)",
+                  retry: "Click Create to try again.") {
+            createdName = n.isEmpty ? nil : n
+            creating = true
+            core.newToken(name: n)
+        }
     }
 
     // MARK: token created
@@ -610,7 +669,7 @@ struct PanelView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(createdName.map { "\($0) is ready" } ?? "Agent token ready")
                         .font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                    Text("Copy the token once. It won't be shown again.")
+                    Text("Copy it once. It leaves the clipboard after a minute.")
                         .font(.system(size: 12)).foregroundStyle(.white.opacity(0.5))
                 }
                 Spacer(minLength: 0)
@@ -635,67 +694,60 @@ struct PanelView: View {
 
     func copyToken() {
         guard let token = core.token else { return }
-        // Current host only (no Universal Clipboard), and marked concealed so clipboard
-        // managers don't keep it (#6).
-        let pb = NSPasteboard.general
-        pb.prepareForNewContents(with: .currentHostOnly)
-        pb.declareTypes([.string, NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")], owner: nil)
-        pb.setString(token, forType: .string)
-        pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        CopiedToken.copy(token)
         core.token = nil
         createdName = nil
         go(.agents)
     }
 }
 
+/// A token on the clipboard (#6): this Mac only (no Universal Clipboard), marked concealed so
+/// clipboard managers don't keep it, and gone after a minute if it is still the last thing
+/// copied. "Still the last thing copied" is the clipboard's change count: NodWarden never reads
+/// the clipboard, so it can't remove something you copied since.
+enum CopiedToken {
+    static let lifetime: TimeInterval = 60
+    /// The last token copy still due to be cleared, for quitting before its minute is up.
+    private static var pending: (board: NSPasteboard, change: Int)?
+
+    /// Writes the token and returns the change count that identifies this copy.
+    @discardableResult
+    static func write(_ token: String, to pb: NSPasteboard) -> Int {
+        // Written straight after `prepareForNewContents`. A `declareTypes` in between would
+        // start the contents over, and may drop the this-Mac-only option with them.
+        pb.prepareForNewContents(with: .currentHostOnly)
+        pb.setString(token, forType: .string)
+        pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        return pb.changeCount
+    }
+
+    /// Clears the clipboard only if nothing was copied since `change`. True if it cleared.
+    @discardableResult
+    static func clear(_ pb: NSPasteboard, ifUnchangedSince change: Int) -> Bool {
+        guard pb.changeCount == change else { return false }
+        pb.clearContents()
+        return true
+    }
+
+    static func copy(_ token: String, to pb: NSPasteboard = .general, lifetime: TimeInterval = CopiedToken.lifetime) {
+        let change = write(token, to: pb)
+        pending = (pb, change)
+        DispatchQueue.main.asyncAfter(deadline: .now() + lifetime) {
+            CopiedToken.clear(pb, ifUnchangedSince: change)
+            if let p = CopiedToken.pending, p.change == change, p.board === pb { CopiedToken.pending = nil }
+        }
+    }
+
+    /// On quit: the token doesn't outlive the app on the clipboard.
+    static func clearPending() {
+        if let p = pending { clear(p.board, ifUnchangedSince: p.change) }
+        pending = nil
+    }
+}
+
 // MARK: - Building blocks
 
-/// State colours, deeper than the bright brand amber so a dot never reads as part of the logo.
-enum Tint {
-    static let brand = Color(red: 0.92, green: 0.62, blue: 0.05)
-    static let ok = Color(red: 0.16, green: 0.62, blue: 0.33)
-    static let warn = Color(red: 0.89, green: 0.40, blue: 0.10)
-    static let bad = Color(red: 0.85, green: 0.20, blue: 0.20)
-}
 
-/// "Nod" in the brand amber, "Warden" in white, as in the logo.
-struct Wordmark: View {
-    var size: CGFloat = 15
-    var body: some View {
-        (Text("Nod").foregroundColor(Tint.brand) + Text("Warden"))
-            .font(.system(size: size, weight: .heavy))
-            .tracking(-0.2)
-            .accessibilityLabel("NodWarden")
-    }
-}
-
-/// Two-option switch; the selected one is a white pill.
-struct Segmented: View {
-    let options: [String]
-    let selected: Int
-    let pick: (Int) -> Void
-    @Namespace private var ns
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(Array(options.enumerated()), id: \.offset) { i, t in
-                Button { pick(i) } label: {
-                    Text(t).font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(i == selected ? .black : .white.opacity(0.7))
-                        .frame(maxWidth: .infinity).frame(height: 26)
-                        .background {
-                            if i == selected { Capsule().fill(.white).matchedGeometryEffect(id: "tab", in: ns) }
-                        }
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(i == selected ? .isSelected : [])
-            }
-        }
-        .padding(3)
-        .background(.white.opacity(0.1), in: Capsule())
-        .animation(springSwap, value: selected)
-    }
-}
 
 /// The one destructive action at the end of a tab: centred red text (Revoke everything,
 /// Clear history).
@@ -730,9 +782,7 @@ struct ResultBadge: View {
     }
     var body: some View {
         let (t, c) = style
-        Text(t).font(.system(size: 10.5, weight: .bold)).foregroundStyle(c)
-            .padding(.horizontal, 8).frame(height: 20)
-            .background(c.opacity(0.14), in: Capsule())
+        StatusBadge(title: t, color: c)
     }
 }
 
@@ -919,38 +969,48 @@ struct XButton: View {
     }
 }
 
-struct Tile: View {
-    let symbol: String
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.white.opacity(0.1))
-            Image(systemName: symbol).font(.system(size: 13, weight: .semibold))
-        }
-        .frame(width: 30, height: 30)
-    }
-}
 
-struct SectionLabel<Action: View>: View {
-    let text: String
+
+struct NotchInputRow<Action: View>: View {
+    let placeholder: String
+    @Binding var text: String
+    let submit: () -> Void
+    var fieldLabel: String?
     @ViewBuilder var action: Action
+    @FocusState private var focused: Bool
+
     var body: some View {
-        HStack {
-            Text(text.uppercased()).font(.system(size: 10.5, weight: .semibold)).tracking(0.6)
-                .foregroundStyle(.white.opacity(0.4))
-            Spacer()
+        HStack(spacing: 8) {
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
+                .foregroundStyle(.primary)
+                .focused($focused)
+                .accessibilityLabel(fieldLabel ?? placeholder)
+                .onSubmit(submit)
+                .task {
+                    await Task.yield()
+                    guard !Task.isCancelled, let panel = islandPanel() else { return }
+                    panel.makeKey()
+                    focused = true
+                }
             action
         }
-        .padding(.horizontal, 4)
     }
 }
 
-struct Card<Content: View>: View {
-    @ViewBuilder var content: Content
+struct AddLink: View {
+    let title: String
+    let action: () -> Void
+
     var body: some View {
-        VStack(spacing: 0) { content }
-            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        Button(action: action) { Label(title, systemImage: "plus").labelStyle(.titleAndIcon) }
+            .buttonStyle(.plain).font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.8))
     }
 }
+
+
 
 struct RowDivider: View {
     var body: some View { Rectangle().fill(.white.opacity(0.07)).frame(height: 1).padding(.leading, 50) }
@@ -963,7 +1023,8 @@ struct Row<Trailing: View>: View {
     var count = 1
     /// Mask the title (a host, item name or login) until clicked; its first letters stay.
     var hidden = false
-    /// Mask the sub line's first part too (a username), keeping what follows " · ".
+    /// Mask every value on the sub line too (username, key, program, device, forwarding host),
+    /// keeping only NodWarden's own words ("→", "forwarded from", "secret").
     var hiddenSub = false
     @ViewBuilder var trailing: Trailing
     @State private var revealed = false
@@ -997,14 +1058,37 @@ struct Row<Trailing: View>: View {
         .accessibilityElement(children: .contain)
     }
 
-    @ViewBuilder var subLine: some View {
-        if hiddenSub, let r = sub.range(of: " · ") {
+    var subLine: some View {
+        MaskedLine(line: sub, masked: hiddenSub && !revealed, hiddenHelp: "Click the row to show.")
+    }
+}
+
+/// A second line ("user · host · → device"). Shown, it is one piece of text; masked, NodWarden's
+/// own words stay and every value is ink. Either way it is cleaned first: one line, no control or
+/// direction characters. A part this doesn't recognise is treated as a value and hidden.
+struct MaskedLine: View {
+    let line: String
+    let masked: Bool
+    var separator = " · "
+    var hiddenHelp = "Click to show."
+
+    var body: some View {
+        if masked {
+            let parts = Display.parts(line)
             HStack(spacing: 0) {
-                MaskedText(text: String(sub[..<r.lowerBound]), masked: !revealed)
-                Text(sub[r.lowerBound...]).lineLimit(1)
+                ForEach(Array(parts.enumerated()), id: \.offset) { i, p in
+                    if i > 0 { Text(separator) }
+                    if !p.lead.isEmpty { Text(p.lead) }
+                    if !p.value.isEmpty { MaskedText(text: p.value, masked: true) }
+                }
             }
+            .lineLimit(1)
+            // One element for VoiceOver, saying what the ink shows and no more.
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(Display.spoken(line)). \(hiddenHelp)")
+            .transition(.opacity)
         } else {
-            Text(sub).lineLimit(1)
+            Text(Display.line(line)).lineLimit(1).transition(.opacity)
         }
     }
 }
@@ -1016,18 +1100,20 @@ struct Row<Trailing: View>: View {
 struct MaskedText: View {
     let text: String
     let masked: Bool
-    static let keep = 2
+    static let keep = Display.keep
 
     /// The hint alone, for text that can't draw ink (the Touch ID prompt): "ro••@20•.•.•".
-    static func hint(_ text: String) -> String {
-        String(text.enumerated().map { i, c in i >= keep && (c.isLetter || c.isNumber) ? "•" : c })
-    }
+    static func hint(_ text: String) -> String { Display.hint(text) }
+
+    /// What is drawn or hidden: the text on one line, without control or direction characters,
+    /// whoever wrote it. Cleaned here too, so nothing reaches the screen around it.
+    var shown: String { Display.line(text) }
 
     /// Runs of (text, hidden).
     var runs: [(String, Bool)] {
         var out: [(String, Bool)] = []
-        for (i, c) in text.enumerated() {
-            let hide = i >= MaskedText.keep && (c.isLetter || c.isNumber)
+        for (i, c) in shown.enumerated() {
+            let hide = Display.hides(i, c)
             if let last = out.last, last.1 == hide { out[out.count - 1].0.append(c) } else { out.append((String(c), hide)) }
         }
         return out
@@ -1035,7 +1121,7 @@ struct MaskedText: View {
 
     var body: some View {
         if !masked {
-            Text(text).lineLimit(1).truncationMode(.middle).transition(.opacity)
+            Text(shown).lineLimit(1).truncationMode(.middle).transition(.opacity)
         } else {
             HStack(spacing: 0) {
                 ForEach(Array(runs.enumerated()), id: \.offset) { _, r in
@@ -1054,7 +1140,10 @@ struct MaskedText: View {
             .frame(minWidth: 0, alignment: .leading)
             .layoutPriority(-1)
             .clipped()
-            .accessibilityLabel("\(text.prefix(MaskedText.keep)), hidden. Click the row to show.")
+            // One element with the hint as its label: the letters under the ink are laid out
+            // for their width only and must not be readable by VoiceOver or anything using it.
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(shown.prefix(MaskedText.keep)), hidden. Click to show.")
             .transition(.opacity)
         }
     }

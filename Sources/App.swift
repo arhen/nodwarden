@@ -7,6 +7,22 @@ import SwiftUI
 
 final class IslandPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+
+    func endFieldEditing() {
+        guard let editor = firstResponder as? NSTextView, editor.isFieldEditor else { return }
+        makeFirstResponder(nil)
+    }
+
+    // This nonactivating panel has no Edit menu to route Paste to its field editor.
+    func pasteIfEditing(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift, .function])
+        guard event.type == .keyDown, event.window === self,
+              modifiers == .command || modifiers == .control,
+              event.charactersIgnoringModifiers?.lowercased() == "v",
+              let editor = firstResponder as? NSTextView, editor.isFieldEditor, editor.isEditable else { return false }
+        editor.paste(nil)
+        return true
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -38,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let dismiss: (NSEvent) -> Void = { [weak self] _ in self?.layout.dismissTick += 1 }
         NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: dismiss)
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            if self?.panel.pasteIfEditing(e) == true { return nil }
             if e.keyCode == 53 { self?.layout.dismissTick += 1 }
             return e
         }
@@ -48,10 +65,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if Settings.shared.lockOnSleep { self?.core.lock() }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: lockNow)
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: lockNow)
-        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main, using: lockNow)
+        let screenLocked: (Notification) -> Void = { [weak self] _ in
+            if Settings.shared.lockOnScreen { self?.core.lock() } else { self?.core.endWindows() }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: screenLocked)
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main, using: screenLocked)
         // Fast user switching: someone else now has the screen and this session runs on behind it.
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main, using: lockNow)
+        // Switching users ends mobile enrollment as well as local approvals.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.core.lock()
+            MainActor.assumeIsolated {
+                ApproverHost.shared.stop()
+            }
+        }
         startIdleLock()
         signal(SIGTERM, SIG_IGN)
         sigterm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
@@ -117,7 +143,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         update(nil)
     }
 
-    func applicationWillTerminate(_ n: Notification) { core.stop() }
+    func applicationWillTerminate(_ n: Notification) {
+        // A token copied less than a minute ago doesn't stay on the clipboard after the app.
+        CopiedToken.clearPending()
+        core.stop()
+    }
 }
 
 // Renders each state to PNG with fake data: `nodwarden --snapshot <dir>`.
@@ -140,10 +170,10 @@ func snapshot(to dir: String) {
     }
     // The status pages size themselves after layout, which a one-pass render doesn't do: draw
     // them in the island shape directly.
-    func page(_ name: String, _ p: Page, _ setup: (Core) -> Void) {
+    func page(_ name: String, _ p: Page, mobile: MobileStep? = nil, _ setup: (Core) -> Void) {
         let core = Core()
         setup(core)
-        let v = PanelView(core: core, page: .constant(p), flat: true)
+        let v = PanelView(core: core, page: .constant(p), flat: true, mobilePreview: mobile)
             .foregroundStyle(.white)
             .padding(.horizontal, 26).padding(.top, 46).padding(.bottom, 22)
             .frame(width: 460)
@@ -153,18 +183,20 @@ func snapshot(to dir: String) {
             .frame(width: 640, alignment: .top)
             .background(LinearGradient(colors: [Color(red: 0.16, green: 0.20, blue: 0.32), Color(red: 0.08, green: 0.09, blue: 0.14)],
                                        startPoint: .top, endPoint: .bottom))
-        let r = ImageRenderer(content: v)
-        r.scale = 2
-        guard let img = r.nsImage, let tiff = img.tiffRepresentation,
-              let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return }
-        try? png.write(to: URL(fileURLWithPath: "\(dir)/\(name).png"))
+        // ImageRenderer substitutes a warning symbol for AppKit text fields.
+        let host = NSHostingView(rootView: v)
+        host.frame.size = host.fittingSize
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(dir)/\(name).png"))
     }
     let now = Date()
     let agents: (Core) -> Void = {
         $0.state = .unlocked
         $0.paired = [Agent(id: "7f3a9c0011", name: "claude-code", since: now.addingTimeInterval(-86400), seen: now),
                      Agent(id: "9b21de4400", name: nil, since: now.addingTimeInterval(-90000), seen: now.addingTimeInterval(-32400))]
-        $0.tokens = [Agent(id: "825a9a1100", name: nil, since: now.addingTimeInterval(-90000), seen: now.addingTimeInterval(-300), usedBy: "claude-code"),
+        $0.tokens = [Agent(id: "825a9a1100", name: nil, since: now.addingTimeInterval(-90000)),
                      Agent(id: "a1", name: "test-device", since: now),
                      Agent(id: "6394ec75fc", name: nil, since: now.addingTimeInterval(-86400))]
     }
@@ -188,6 +220,14 @@ func snapshot(to dir: String) {
     page("p9d-unlocking", .home) { $0.state = .locked; $0.unlocking = true }
     page("p8c-login", .home) { $0.state = .unlocked; $0.keyCount = 14; $0.stale = true; $0.show("login") }
     page("p4-agents", .agents, agents)
+    page("p4c-approvers", .approver, mobile: .devices) { _ in }
+    page("mobile-relay", .approver, mobile: .relay) { _ in }
+    if let url = URL(string: "https://relay.example.invalid"),
+       let invite = try? Invitation(relay: url, host: Data(repeating: 0, count: 32)) {
+        page("mobile-scan", .approver, mobile: .scan(invite)) { _ in }
+        page("mobile-scan-large", .approver, mobile: .scan(invite, large: true)) { _ in }
+    }
+    page("mobile-compare", .approver, mobile: .compare("AB 23 F0 91 CD")) { _ in }
     page("p4b-agents-empty", .agents) { $0.state = .unlocked }
     let past: [HistoryEntry] = [
         HistoryEntry(id: 1, kind: "git", title: "Git commit", sub: "Signin Key · fish", result: .auto, at: now.addingTimeInterval(-60), count: 12),

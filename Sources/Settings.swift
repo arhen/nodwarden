@@ -10,14 +10,17 @@ final class Settings: ObservableObject {
 
     private func bool(_ key: String, _ fallback: Bool) -> Bool { d.object(forKey: key) as? Bool ?? fallback }
 
-    /// Mask hosts, items and usernames in History and the Allow list.
+    /// Mask hosts, items, usernames, key names, programs and devices in History and the Allow
+    /// list: titles and second lines, their tooltips and VoiceOver labels.
     @Published var maskLists: Bool { didSet { d.set(maskLists, forKey: "maskLists") } }
-    /// Mask them on the request card and in the Touch ID prompt too.
+    /// Mask them on the request card (both lines) and in the Touch ID prompt too. What is being
+    /// approved and for how long is never masked.
     @Published var maskRequests: Bool { didSet { d.set(maskRequests, forKey: "maskRequests") } }
     @Published var keepHistory: Bool { didSet { d.set(keepHistory, forKey: "keepHistory") } }
     /// Minutes without keyboard or mouse before locking; 0 = never.
     @Published var idleLockMinutes: Int { didSet { d.set(idleLockMinutes, forKey: "idleLockMinutes") } }
     @Published var lockOnSleep: Bool { didSet { d.set(lockOnSleep, forKey: "lockOnSleep") } }
+    @Published var lockOnScreen: Bool { didSet { d.set(lockOnScreen, forKey: "lockOnScreen") } }
     @Published var offerWindows: Bool { didSet { d.set(offerWindows, forKey: "offerWindows") } }
     @Published var autoTouchID: Bool { didSet { d.set(autoTouchID, forKey: "autoTouchID") } }
     @Published var sound: Bool { didSet { d.set(sound, forKey: "sound") } }
@@ -34,6 +37,7 @@ final class Settings: ObservableObject {
         keepHistory = d.object(forKey: "keepHistory") as? Bool ?? true
         idleLockMinutes = d.object(forKey: "idleLockMinutes") as? Int ?? 15
         lockOnSleep = d.object(forKey: "lockOnSleep") as? Bool ?? true
+        lockOnScreen = d.object(forKey: "lockOnScreen") as? Bool ?? (d.object(forKey: "lockOnSleep") as? Bool ?? true)
         offerWindows = d.object(forKey: "offerWindows") as? Bool ?? true
         autoTouchID = d.object(forKey: "autoTouchID") as? Bool ?? true
         sound = d.object(forKey: "sound") as? Bool ?? true
@@ -166,10 +170,10 @@ struct SettingsPage: View {
             VStack(alignment: .leading, spacing: 14) {
                 section("Privacy") {
                     toggle("Hide hosts and names", $s.maskLists, id: "maskLists",
-                           info: "History and the Allow list show only the first letters of hosts, items and usernames. Click a row to show it. Keeps them out of screenshots and recordings.")
+                           info: "History and the Allow list show only the first letters of hosts, items, usernames, keys, programs and devices. Click a row to show it. Keeps them out of screenshots and recordings.")
                     RowDivider()
                     toggle("Hide them in requests too", $s.maskRequests, id: "maskRequests",
-                           info: "The request card and the Touch ID prompt show only the first letters too. You approve with less on screen.")
+                           info: "The request card and the Touch ID prompt show only the first letters too; what is asked and for how long stays readable. Click the card to show it. You approve with less on screen.")
                     RowDivider()
                     toggle("Keep history", $s.keepHistory, id: "keepHistory",
                            info: "Lists what was asked and what happened. Kept in memory only and cleared when NodWarden quits. Off: nothing is recorded, and the list is cleared now.")
@@ -183,8 +187,11 @@ struct SettingsPage: View {
                         }
                     }
                     RowDivider()
-                    toggle("Lock on screen lock or sleep", $s.lockOnSleep, id: "lockOnSleep",
-                           info: "Also on switching users. Locking ends every Allow window.")
+                    toggle("Lock on sleep", $s.lockOnSleep, id: "lockOnSleep",
+                           info: "Lock the vault when the Mac sleeps. Switching users always locks it.")
+                    RowDivider()
+                    toggle("Lock with screen", $s.lockOnScreen, id: "lockOnScreen",
+                           info: "Off: screen locking ends Allow windows but leaves the vault in memory. Idle and sleep locks still apply.")
                 }
                 section("Requests") {
                     toggle("Offer “Allow for N minutes”", $s.offerWindows, id: "offerWindows",

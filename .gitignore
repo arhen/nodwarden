@@ -1,3 +1,4 @@
 build/
 core/target/
 .review/
+mobile/*.xcodeproj/

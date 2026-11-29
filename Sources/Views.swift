@@ -56,7 +56,7 @@ struct IslandShape: Shape {
 let springOpen = Animation.spring(response: 0.42, dampingFraction: 0.8)
 let springClose = Animation.spring(response: 0.34, dampingFraction: 1.0)
 /// Small content swaps (icon ↔ label, status changes): quick, no overshoot.
-let springSwap = Animation.spring(response: 0.28, dampingFraction: 0.9)
+
 
 /// Blurs and scales while fading, so a swap reads as one element morphing.
 struct BlurScale: ViewModifier {
@@ -205,6 +205,14 @@ struct IslandView: View {
         .onChange(of: layout.dismissTick) { _, _ in
             if pinned { withAnimation(springClose) { pinned = false } }
         }
+        .onChange(of: mode) { _, next in
+            // Only hand keyboard ownership back when the island folds, never between tabs.
+            if next != .expanded, let panel = islandPanel(), panel.isKeyWindow {
+                panel.endFieldEditing()
+                panel.orderOut(nil)
+                panel.orderFrontRegardless()
+            }
+        }
         .onChange(of: pinned) { _, p in
             guard !p else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
@@ -213,6 +221,9 @@ struct IslandView: View {
         }
         // A new token is shown once: keep the panel open on it.
         .onChange(of: core.token) { _, t in if t != nil, current == nil { withAnimation(springOpen) { pinned = true } } }
+        // A lock (idle, sleep, screen, another user) ends a waiting prompt even if the core is
+        // slow to take the request away.
+        .onChange(of: core.promptEpoch) { _, _ in cancelPrompt() }
         .onChange(of: current?.id) { old, id in
             cancelPrompt()
             revealedRequest = nil
@@ -221,7 +232,7 @@ struct IslandView: View {
             // Arm Touch ID by itself only when the island has been empty for a moment. After a
             // queue advance the next request waits for a click, so two touches can't release
             // two things (#14).
-            if old == nil, let id, Settings.shared.autoTouchID, Date().timeIntervalSince(clearedAt) > Self.rearmDelay,
+            if old == nil, let id, Settings.shared.autoTouchID, managementAllowsAutoPrompt(), Date().timeIntervalSince(clearedAt) > Self.rearmDelay,
                let r = core.queue.first(where: { $0.id == id }) {
                 approve(r, minutes: nil, auto: true)
             }
@@ -341,9 +352,9 @@ struct IslandView: View {
 
     func resultStyle(_ o: Outcome) -> (icon: String, color: Color, title: String, label: String) {
         switch o {
-        case .approved(let d): return ("checkmark.circle.fill", .green, "Released", d)
+        case .approved(let d, let mobile): return (mobile ? "ipad.and.iphone" : "checkmark.circle.fill", .green, "Released", d)
         case .auto(let d): return ("checkmark.circle.fill", .green, "Allowed (auto)", d)
-        case .denied(let d): return ("xmark.circle.fill", .red, "Denied", d)
+        case .denied(let d, let mobile): return (mobile ? "ipad.and.iphone" : "xmark.circle.fill", .red, "Denied", d)
         case .expired(let d): return ("xmark.circle.fill", .red, "Timed out", d)
         case .cancelled(let d): return ("xmark.circle.fill", .red, "Cancelled", d)
         case .notFound(let d): return ("exclamationmark.circle.fill", .orange, "No match", d)
@@ -364,8 +375,10 @@ struct IslandView: View {
                 .font(.system(size: 14, weight: .semibold))
                 .fixedSize()
             if !s.label.isEmpty {
-                // Hosts and item names: masked here as in the lists (Settings → Hide hosts and names).
-                MaskedText(text: s.label, masked: settings.maskLists)
+                // Hosts and item names: masked here as in the lists and on the request card
+                // (either setting), unless it is NodWarden's own wording ("Git commit").
+                MaskedText(text: s.label, masked: (settings.maskLists || settings.maskRequests)
+                                                  && !Display.genericTitles.contains(s.label))
                     .font(.system(size: 13))
                     .foregroundStyle(.white.opacity(0.6))
                     .lineLimit(1)
@@ -381,7 +394,19 @@ struct IslandView: View {
     }
 
     func requestView(_ r: CredRequest) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        // Settings → Hide them in requests too: the title and every value on the second line
+        // (username, host, key, program, device, forwarding host) until you click the card.
+        // What kind of request it is, the buttons and the countdown are never hidden.
+        let masking = settings.maskRequests
+        let hidden = masking && revealedRequest != r.id
+        let reveal: () -> Void = {
+            guard masking else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                revealedRequest = revealedRequest == r.id ? nil : r.id
+            }
+        }
+        let revealHelp = masking ? (hidden ? "Click to show" : "Click to hide") : ""
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 12) {
                 if r.ssh != nil {
                     ZStack {
@@ -396,19 +421,14 @@ struct IslandView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         // user@host: when it doesn't fit, cut the user, never the verified host.
-                        let maskable = Settings.shared.maskRequests && r.ssh?.purpose != "git signing"
-                        MaskedText(text: r.title, masked: maskable && revealedRequest != r.id)
+                        // A title NodWarden worded itself ("Git commit") names nothing: never ink.
+                        MaskedText(text: r.title, masked: hidden && !r.genericTitle)
                             .font(.system(size: 15, weight: .semibold)).lineLimit(1)
                             .truncationMode(r.ssh?.purpose == "login" ? .head : .tail)
                             // Click to check what you're approving; click again to hide.
                             .contentShape(Rectangle())
-                            .onTapGesture {
-                                guard maskable else { return }
-                                withAnimation(.easeOut(duration: 0.25)) {
-                                    revealedRequest = revealedRequest == r.id ? nil : r.id
-                                }
-                            }
-                            .help(maskable ? (revealedRequest == r.id ? "Click to hide" : "Click to show") : "")
+                            .onTapGesture(perform: reveal)
+                            .help(revealHelp)
                         if core.queue.count > 1 {
                             Text("+\(core.queue.count - 1)")
                                 .font(.system(size: 11, weight: .bold))
@@ -418,10 +438,13 @@ struct IslandView: View {
                                 .transition(.blurSwap())
                         }
                     }
-                    Text(r.ssh == nil ? "\(r.detail)  ·  → \(r.device)" : r.detail)
+                    MaskedLine(line: r.detailLine, masked: hidden, separator: "  ·  ")
                         .font(.system(size: 12))
                         .foregroundStyle(.white.opacity(0.6))
                         .lineLimit(1)
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: reveal)
+                        .help(revealHelp)
                 }
                 Spacer(minLength: 8)
                 Countdown(start: r.arrived, total: r.timeout).id(r.id)
@@ -443,7 +466,7 @@ struct IslandView: View {
                             .buttonStyle(Pill(.quiet, flat: true))
                             .accessibilityLabel("Allow for \(minutes) minutes")
                         Button {
-                            let steps = [5, 10, 30, 60]
+                            let steps = ApprovalOffer.durations
                             withAnimation(springSwap) {
                                 minutes = steps[((steps.firstIndex(of: minutes) ?? 1) + 1) % steps.count]
                             }
@@ -511,28 +534,12 @@ struct IslandView: View {
         // A click right after the request changed was meant for the previous one (#14).
         guard auto || Date().timeIntervalSince(shownAt) > 0.6 else { return }
         confirming = true
-        var what: String
-        if let s = r.ssh {
-            let target: String
-            switch s.purpose {
-            case "login": target = "log in to \(r.title) with \(s.key)"
-            case "git signing": target = m == nil ? "sign a git commit with \(s.key)" : "sign git commits with \(s.key)"
-            case "unverified data": target = "sign unverified data with \(s.key)"
-            default: target = "use \(s.key) for \(s.purpose)"
-            }
-            // A forwarded request was made on the other host; the local program only relays it.
-            let who = s.via.map { "a program on \($0)" } ?? s.app
-            what = "let \(who) \(target)" + duration(m)
-        } else {
-            what = m == nil ? "release \(r.title) to \(r.device)" + duration(nil)
-                            : "allow \(r.title) for \(r.device)" + duration(m)
-        }
+        // Masked, every name in the prompt (target, key, program, device, forwarding host) is
+        // its hint, as on the card; what is done and for how long is always spelled out.
+        let what = r.approvalReason(window: m != nil, masked: Settings.shared.maskRequests, scope: duration(m))
         let ctx = LAContext()
         prompt = ctx
         touchIDProblem = nil
-        if Settings.shared.maskRequests, r.ssh?.purpose != "git signing" {
-            what = what.replacingOccurrences(of: r.title, with: MaskedText.hint(r.title))
-        }
         // The window length is fixed now; the prompt text already names it (#25).
         let frozenMinutes = m
         confirmPresence(ctx, what) { ok, problem in
@@ -594,7 +601,7 @@ struct Monogram: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.white.opacity(0.12))
-            Text(text.first.map { String($0).uppercased() } ?? "?")
+            Text(Display.line(text).first.map { String($0).uppercased() } ?? "?")
                 .font(.system(size: 17, weight: .bold, design: .rounded))
         }
         .frame(width: 36, height: 36)
@@ -643,6 +650,8 @@ struct Countdown: View {
 struct AllowButton: View {
     let waiting: Bool
     let filled: Bool
+    var label = "Allow"
+    var height: CGFloat = 30
     let action: () -> Void
     @State private var hover = false
 
@@ -657,19 +666,20 @@ struct AllowButton: View {
                 fingerprint
                     .modifier(BlurScale(on: !showText, scale: 0.6, y: -6))
                     .scaleEffect(filled ? 1.15 : 1)
-                Text("Allow")
+                Text(label)
                     .modifier(BlurScale(on: showText, scale: 0.7, y: 6))
             }
             // Same width for both, so the button never jumps.
-            .frame(width: 44)
+            .frame(minWidth: 44)
         }
-        .buttonStyle(Pill(.primary))
+        .buttonStyle(Pill(.primary, height: height))
         .disabled(filled)
         .onHover { h in withAnimation(reduceMotion ? .easeOut(duration: 0.12) : springSwap) { hover = h } }
         .animation(reduceMotion ? .easeOut(duration: 0.12) : springSwap, value: waiting)
         .animation(.spring(response: 0.3, dampingFraction: 0.6), value: filled)
-        .help(waiting ? "Touch the sensor, or click to allow" : "Allow")
-        .accessibilityLabel("Allow")
+        .help(waiting ? "Confirm with Touch ID" : label)
+        .accessibilityLabel(label)
+        .accessibilityValue(waiting ? "Waiting for Touch ID" : "")
     }
 
     var glyph: some View {
@@ -689,39 +699,5 @@ struct AllowButton: View {
                 }
                 .mask(glyph)
             }
-    }
-}
-
-struct Pill: ButtonStyle {
-    enum Kind { case primary, quiet, danger }
-    static let dangerText = Color(red: 1, green: 0.45, blue: 0.45)
-    let kind: Kind
-    var flat = false
-    var compact = false
-    var height: CGFloat = 30
-    init(_ kind: Kind, flat: Bool = false, compact: Bool = false, height: CGFloat = 30) {
-        self.kind = kind; self.flat = flat; self.compact = compact; self.height = height
-    }
-
-    var fill: Color {
-        switch kind {
-        case .primary: return .white
-        case .quiet: return .white.opacity(0.14)
-        case .danger: return .red.opacity(0.18)
-        }
-    }
-
-    func makeBody(configuration c: Configuration) -> some View {
-        c.label
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(kind == .primary ? Color.black : (kind == .danger ? Pill.dangerText : .white))
-            .padding(.leading, compact ? 4 : 16)
-            .padding(.trailing, compact ? 12 : (flat ? 6 : 16))
-            .frame(height: height)
-            .background(flat ? Color.clear : fill, in: Capsule())
-            .opacity(c.isPressed ? 0.8 : 1)
-            .scaleEffect(c.isPressed ? 0.96 : 1)
-            .animation(.easeOut(duration: 0.1), value: c.isPressed)
-            .contentShape(Capsule())
     }
 }

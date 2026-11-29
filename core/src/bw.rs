@@ -9,6 +9,12 @@
 //! `node` and `bw.js` are resolved once at start to absolute real paths. Every
 //! directory walked through on the way, and the files themselves, must be ones
 //! no other user can change (see `resolve_trusted`).
+//!
+//! `bw` gets a small environment of its own, not this process's (see `child_env`): nothing
+//! in it can make `node` load other code, and its PATH holds only the directory of the
+//! trusted `node` and the system's.
+//!
+//! What `bw` prints on stderr never leaves this module. Callers get a reason code.
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -34,14 +40,80 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// macOS `admin` group. Its members can use sudo, so a directory they can write
 /// (Homebrew's `/opt/homebrew/bin` is 775 user:admin) gives them nothing new.
 const ADMIN_GID: u32 = 80;
+/// The most of `bw`'s stdout that is kept. `list items` is the whole vault, so this is far
+/// above any real one; beyond it the run fails instead of filling memory.
+const MAX_STDOUT: usize = 256 * 1024 * 1024;
+/// The most of its stderr that is kept. It only picks a reason code; the rest is read and dropped.
+const MAX_STDERR: usize = 64 * 1024;
+/// What `bw` may inherit from this process: where its data is, and how text is encoded.
+/// Everything else is dropped. In particular `NODE_OPTIONS`, `NODE_PATH` and `DYLD_*` (they
+/// load code into `node`), `BW_SESSION`, and whatever secrets the parent's environment holds.
+const PASS_ENV: [&str; 7] = ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"];
+/// Where `bw` may look for programs, after the directory of the trusted `node`.
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+fn process_env(key: &str) -> Option<OsString> {
+    std::env::var_os(key)
+}
+
+/// The whole environment of a `bw` run. `get` reads this process's environment.
+fn child_env(node: &Path, get: impl Fn(&str) -> Option<OsString>) -> Vec<(OsString, OsString)> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut env: Vec<(OsString, OsString)> = PASS_ENV
+        .iter()
+        .filter_map(|&k| get(k).filter(|v| !v.is_empty()).map(|v| (OsString::from(k), v)))
+        .collect();
+    // Never the inherited PATH. The directory of `node` passed `resolve_trusted`; one with a
+    // `:` in its name would read as two entries, so it is left out.
+    let mut path = OsString::new();
+    if let Some(dir) = node.parent().filter(|d| d.is_absolute() && !d.as_os_str().as_bytes().contains(&b':')) {
+        path.push(dir);
+        path.push(":");
+    }
+    path.push(SYSTEM_PATH);
+    env.push(("PATH".into(), path));
+    env.push(("BW_NOINTERACTION".into(), "true".into()));
+    env
+}
+
+/// Why `bw` could not be run to the end. Only the code is logged or shown, never the
+/// operating system's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Spawn,
+    Stdin,
+    Pipes,
+    Io,
+    Timeout,
+}
+
+impl Failure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Failure::Spawn => "bw_spawn",
+            Failure::Stdin => "bw_stdin",
+            Failure::Pipes => "bw_pipes",
+            Failure::Io => "bw_io",
+            Failure::Timeout => "bw_timeout",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Bw {
     pub node: PathBuf,
     pub script: PathBuf,
+    /// The environment every `bw` run gets, fixed when the tools were resolved.
+    env: Vec<(OsString, OsString)>,
 }
 
 impl Bw {
+    /// A `Bw` for tests, from paths that are not checked.
+    #[cfg(test)]
+    pub(crate) fn unchecked(node: PathBuf, script: PathBuf) -> Self {
+        Self { env: child_env(&node, process_env), node, script }
+    }
+
     /// Finds `node` and the real `bw.js`. NodWarden passes both as absolute paths in
     /// `NODWARDEN_NODE` / `NODWARDEN_BW`; PATH is the fallback when aac-core is run by hand.
     pub fn resolve() -> Result<Self, String> {
@@ -56,41 +128,43 @@ impl Bw {
         let node = resolve_trusted(node)?;
         let script = resolve_trusted(bw)?;
         check_node_script(&script)?;
-        Ok(Self { node, script })
+        Ok(Self { env: child_env(&node, process_env), node, script })
     }
 
     /// Runs `bw <args>` with the session given through stdin. Output is zeroized on drop.
-    pub async fn run(&self, session: Option<&SecretString>, args: &[&str]) -> Result<Output, String> {
+    pub async fn run(&self, session: Option<&SecretString>, args: &[&str]) -> Result<Output, Failure> {
         let mut cmd = tokio::process::Command::new(&self.node);
         // With the vault server unreachable, bw leaves one rejected promise unhandled (its
         // server-config fetch). Node's default for that is to exit before bw prints anything,
         // so even `list items` from the local copy fails. As a warning, bw works offline.
         cmd.arg("--unhandled-rejections=warn").arg("-e").arg(LOADER).arg(&self.script).args(args);
-        cmd.env_remove("BW_SESSION")
-            .env("BW_NOINTERACTION", "true")
+        // Only `child_env`: nothing else of this process's environment reaches `bw`.
+        cmd.env_clear()
+            .envs(self.env.iter().map(|var| (&var.0, &var.1)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| format!("bw: {e}"))?;
+        let mut child = cmd.spawn().map_err(|_| Failure::Spawn)?;
         if let Some(mut stdin) = child.stdin.take() {
             let line = Zeroizing::new(format!("{}\n", session.map(|s| s.expose_secret()).unwrap_or("")));
-            stdin.write_all(line.as_bytes()).await.map_err(|e| format!("bw stdin: {e}"))?;
+            stdin.write_all(line.as_bytes()).await.map_err(|_| Failure::Stdin)?;
         }
-        let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            return Err("bw: no output pipes".into());
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(Failure::Pipes);
         };
         let work = async {
-            let mut err = Vec::new();
-            let (out, _, status) = tokio::join!(read_zeroizing(stdout), stderr.read_to_end(&mut err), child.wait());
+            let (out, err, status) =
+                tokio::join!(read_zeroizing(stdout, MAX_STDOUT), read_capped(stderr, MAX_STDERR), child.wait());
             Ok::<_, std::io::Error>((out?, err, status?))
         };
         // On timeout `child` is dropped at the end of this function, which kills it.
         let (stdout, stderr, status) = tokio::time::timeout(TIMEOUT, work)
             .await
-            .map_err(|_| "bw timed out".to_string())?
-            .map_err(|e| format!("bw: {e}"))?;
-        Ok(Output { ok: status.success(), stdout, stderr: String::from_utf8_lossy(&stderr).into_owned() })
+            .map_err(|_| Failure::Timeout)?
+            .map_err(|_| Failure::Io)?;
+        let stderr = Zeroizing::new(String::from_utf8_lossy(&stderr).into_owned());
+        Ok(Output { ok: status.success(), stdout, stderr })
     }
 
     /// Locks bw so a session copied from anywhere stops working. Tries twice; the result is
@@ -105,9 +179,10 @@ impl Bw {
     }
 }
 
-/// What a failed `bw` run means, read from its stderr: "login", "offline" or "failed". Only
-/// this code reaches the panel, which words it; the raw text goes to the log.
-pub fn reason(stderr: &str) -> &'static str {
+/// What a failed `bw` run means, read from its stderr: "locked", "login", "offline" or
+/// "failed". Only this code leaves the module: the text itself is neither shown nor logged,
+/// since `bw` can quote what it was asked for.
+fn reason(stderr: &str) -> &'static str {
     let s = stderr.to_ascii_lowercase();
     let any = |words: &[&str]| words.iter().any(|w| s.contains(w));
     if any(&["vault is locked", "master password"]) {
@@ -122,15 +197,51 @@ pub fn reason(stderr: &str) -> &'static str {
     }
 }
 
+/// Why `bw get item` failed, read from its stderr: "locked", "ambiguous" (more than one
+/// item matches) or "not_found".
+fn lookup_reason(stderr: &str) -> &'static str {
+    let s = stderr.to_ascii_lowercase();
+    if s.contains("locked") || s.contains("master password") {
+        "locked"
+    } else if s.contains("more than one result") {
+        "ambiguous"
+    } else {
+        "not_found"
+    }
+}
+
+/// Reads to the end and keeps at most `max` bytes. It goes on reading past that, so the
+/// child never blocks on a full pipe.
+async fn read_capped<R: AsyncRead + Unpin>(mut r: R, max: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => return out,
+            Ok(n) => {
+                let room = max.saturating_sub(out.len());
+                out.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+    }
+}
+
 /// Reads to the end without leaving plaintext behind: a plain `Vec` frees its old
 /// buffer unwiped every time it grows, and `bw list items` is the whole decrypted vault.
-async fn read_zeroizing<R: AsyncRead + Unpin>(mut r: R) -> std::io::Result<Zeroizing<Vec<u8>>> {
+/// More than `max` bytes is an error, reported once the stream ends: what is over the limit
+/// is read and dropped, so the child is not left blocked on a full pipe.
+async fn read_zeroizing<R: AsyncRead + Unpin>(mut r: R, max: usize) -> std::io::Result<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(Vec::with_capacity(64 * 1024));
     let mut chunk = Zeroizing::new([0u8; 16 * 1024]);
+    let mut over = false;
     loop {
         let n = r.read(&mut chunk[..]).await?;
         if n == 0 {
-            return Ok(out);
+            return if over { Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "output too large")) } else { Ok(out) };
+        }
+        if over || out.len() + n > max {
+            over = true;
+            continue;
         }
         if out.len() + n > out.capacity() {
             let mut bigger = Zeroizing::new(Vec::with_capacity((out.capacity() * 2).max(out.len() + n)));
@@ -160,7 +271,20 @@ impl Secret {
 pub struct Output {
     pub ok: bool,
     pub stdout: Zeroizing<Vec<u8>>,
-    pub stderr: String,
+    /// Private: read only by the two methods below, and wiped when dropped.
+    stderr: Zeroizing<String>,
+}
+
+impl Output {
+    /// Why the run failed: "locked", "login", "offline" or "failed".
+    pub fn reason(&self) -> &'static str {
+        reason(&self.stderr)
+    }
+
+    /// Why `bw get item` failed: "locked", "ambiguous" or "not_found".
+    pub fn lookup_reason(&self) -> &'static str {
+        lookup_reason(&self.stderr)
+    }
 }
 
 /// The one resolver for the tools both sides run (#23). `aac-core --tools` prints this as JSON
@@ -382,11 +506,68 @@ mod tests {
         assert_eq!(reason("Vault is locked."), "locked", "a session bw doesn't accept");
     }
 
+    #[test]
+    fn a_failed_lookup_is_a_code_never_the_text() {
+        assert_eq!(lookup_reason("Vault is locked."), "locked");
+        assert_eq!(lookup_reason("? Master password: [input is hidden]"), "locked");
+        assert_eq!(lookup_reason("More than one result was found. Try getting a specific object by `id` instead."), "ambiguous");
+        assert_eq!(lookup_reason("Not found."), "not_found");
+        // Text that quotes the query stays inside the module: callers only ever see a code.
+        let out = Output { ok: false, stdout: Zeroizing::new(Vec::new()), stderr: Zeroizing::new("Not found: hunter2@example".into()) };
+        assert_eq!((out.lookup_reason(), out.reason()), ("not_found", "failed"));
+        for f in [Failure::Spawn, Failure::Stdin, Failure::Pipes, Failure::Io, Failure::Timeout] {
+            assert!(f.code().starts_with("bw_") && f.code().bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        }
+    }
+
+    /// `bw` gets a small environment of its own: nothing that loads code into node, no
+    /// session, no inherited PATH.
+    #[test]
+    fn bw_gets_only_the_allowed_environment() {
+        let parent = |k: &str| -> Option<OsString> {
+            match k {
+                "HOME" => Some("/Users/someone".into()),
+                "LANG" => Some("en_US.UTF-8".into()),
+                "TMPDIR" => Some("".into()),
+                "PATH" => Some("/tmp/planted:/usr/bin".into()),
+                "NODE_OPTIONS" => Some("--require /tmp/planted/hook.js".into()),
+                "NODE_PATH" => Some("/tmp/planted".into()),
+                "DYLD_INSERT_LIBRARIES" => Some("/tmp/planted/lib.dylib".into()),
+                "BW_SESSION" => Some("not-a-real-session".into()),
+                "NODE_EXTRA_CA_CERTS" => Some("/tmp/planted/ca.pem".into()),
+                _ => None,
+            }
+        };
+        let env = child_env(Path::new("/opt/homebrew/Cellar/node/22/bin/node"), parent);
+        let get = |k: &str| env.iter().find(|(name, _)| name == k).map(|(_, v)| v.to_string_lossy().into_owned());
+        assert_eq!(get("HOME").as_deref(), Some("/Users/someone"));
+        assert_eq!(get("LANG").as_deref(), Some("en_US.UTF-8"));
+        assert_eq!(get("TMPDIR"), None, "an empty value is not passed on");
+        assert_eq!(get("PATH").as_deref(), Some("/opt/homebrew/Cellar/node/22/bin:/usr/bin:/bin:/usr/sbin:/sbin"));
+        assert_eq!(get("BW_NOINTERACTION").as_deref(), Some("true"));
+        for dropped in ["NODE_OPTIONS", "NODE_PATH", "DYLD_INSERT_LIBRARIES", "BW_SESSION", "NODE_EXTRA_CA_CERTS"] {
+            assert_eq!(get(dropped), None, "{dropped} reached bw");
+        }
+        assert!(env.iter().all(|(_, v)| !v.to_string_lossy().contains("planted")));
+        // A directory whose name would split PATH in two is left out of it.
+        let odd = child_env(Path::new("/opt/a:b/node"), |_| None);
+        assert_eq!(odd.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()), Some(SYSTEM_PATH.into()));
+    }
+
     #[tokio::test]
     async fn output_is_read_whole_across_buffer_growth() {
         let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-        let out = read_zeroizing(&data[..]).await.unwrap();
+        let out = read_zeroizing(&data[..], data.len()).await.unwrap();
         assert_eq!(&out[..], &data[..]);
+    }
+
+    #[tokio::test]
+    async fn output_is_bounded() {
+        let data = vec![7u8; 100_000];
+        assert!(read_zeroizing(&data[..], data.len() - 1).await.is_err(), "stdout over the limit was kept");
+        // stderr: the start is kept, the rest is read and dropped.
+        assert_eq!(read_capped(&data[..], 10).await, [7u8; 10]);
+        assert_eq!(read_capped(&data[..], usize::MAX).await.len(), data.len());
     }
 
     /// The point of the loader (#1): `bw` gets the session and its arguments, and `ps` shows neither
@@ -408,10 +589,10 @@ console.log(JSON.stringify({ session: process.env.BW_SESSION, args: process.argv
 "#,
         )
         .unwrap();
-        let bw = Bw { node, script };
+        let bw = Bw::unchecked(node, script);
         let marker = "c2Vzc2lvbi1tYXJrZXItbm90LWEtcmVhbC1rZXk=";
         let out = bw.run(Some(&SecretString::from(marker.to_owned())), &["get", "item", "--", "x y"]).await.unwrap();
-        assert!(out.ok, "{}", out.stderr);
+        assert!(out.ok, "fake bw failed ({})", out.reason());
         #[derive(Deserialize)]
         struct Seen {
             session: String,

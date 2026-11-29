@@ -112,7 +112,8 @@ pub struct SignAsk {
 }
 
 impl SignAsk {
-    fn allow_key(&self) -> Option<AllowKey> {
+    /// What an Allow window for this request would cover; None when it can't have one.
+    pub fn allow_key(&self) -> Option<AllowKey> {
         allow_key(&self.fingerprint, &self.host_key, &self.user, &self.purpose, &self.peer, &self.via)
             .map(|mut k| {
                 k.host_label = Label(self.host.clone().unwrap_or_default());
@@ -143,7 +144,7 @@ impl std::fmt::Display for Label {
 /// What an Allow window covers: one key, one purpose, one program instance, and for a login
 /// one host key and one user (#2, #3, #4).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct AllowKey {
+pub struct AllowKey {
     fingerprint: String,
     /// The server's host key fingerprint, not its name (#2); None for git signing.
     host_key: Option<String>,
@@ -194,12 +195,34 @@ pub struct State {
     /// Window -> (ends at, its full length in seconds).
     allowed: HashMap<AllowKey, (Instant, u64)>,
     waiting: HashMap<i32, usize>,
+    /// Counts locks. A request carries the value from when it arrived and is signed only if
+    /// it is still the same, so a lock wins over a request in flight even when the keys are
+    /// loaded again right after.
+    generation: u64,
 }
 
 impl State {
     pub fn clear(&mut self) {
+        self.generation += 1;
         self.keys.clear();
         self.allowed.clear();
+    }
+
+    /// Whether an Allow window covers `k` at this moment. Windows that ran out are dropped.
+    fn window_open(&mut self, k: &AllowKey) -> bool {
+        let now = Instant::now();
+        self.allowed.retain(|_, (t, _)| *t > now);
+        self.allowed.contains_key(k)
+    }
+
+    /// The last check before a signature is made. The caller holds the lock that End, End
+    /// all and Lock also take, so either the signature comes first or it is refused.
+    ///
+    /// `generation`: `State::generation` when the request arrived; a lock since then refuses it.
+    /// `window`: set when no person approved this request and an Allow window stood in for
+    /// one. That window must be open now, not only when the request was queued.
+    fn may_sign(&mut self, generation: u64, window: Option<&AllowKey>) -> bool {
+        self.generation == generation && window.is_none_or(|k| self.window_open(k))
     }
 
     /// Open Allow windows, for the status panel (#5). `id` is stable for a window, so the UI can
@@ -253,8 +276,9 @@ impl State {
 
 pub type Shared = Arc<Mutex<State>>;
 
-pub fn socket_path() -> Result<PathBuf, String> {
-    Ok(dirs::home_dir().ok_or("no home directory")?.join(".nodwarden").join("ssh-agent.sock"))
+/// Errors of this module that reach the log are fixed codes, not the system's text.
+pub fn socket_path() -> Result<PathBuf, &'static str> {
+    Ok(dirs::home_dir().ok_or("no_home")?.join(".nodwarden").join("ssh-agent.sock"))
 }
 
 #[derive(Deserialize)]
@@ -272,15 +296,15 @@ struct BwSshItem {
 }
 
 /// Loads SSH key items. Other fields of the vault are never deserialized (#9).
-/// The SSH keys in the vault. On failure: (reason code for the panel, text for the log).
-pub async fn load_keys(bw: &Bw, session: &secrecy::SecretString) -> Result<Vec<Key>, (&'static str, String)> {
+/// The SSH keys in the vault. On failure: (reason code for the panel, code for the log).
+/// Neither is `bw`'s own text or the parser's: both can quote what is in the vault.
+pub async fn load_keys(bw: &Bw, session: &secrecy::SecretString) -> Result<Vec<Key>, (&'static str, &'static str)> {
     let out = bw.run(Some(session), &["list", "items"]).await
-        .map_err(|e| (if e.contains("timed out") { "timeout" } else { "failed" }, e))?;
+        .map_err(|e| (if e == crate::bw::Failure::Timeout { "timeout" } else { "failed" }, e.code()))?;
     if !out.ok {
-        let why = out.stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output").trim();
-        return Err((crate::bw::reason(&out.stderr), format!("bw list items failed: {}", why.chars().take(120).collect::<String>())));
+        return Err((out.reason(), "bw_list_failed"));
     }
-    let items: Vec<BwSshItem> = serde_json::from_slice(&out.stdout).map_err(|e| ("failed", e.to_string()))?;
+    let items: Vec<BwSshItem> = serde_json::from_slice(&out.stdout).map_err(|_| ("failed", "bw_list_unreadable"))?;
     let mut keys = Vec::new();
     for it in items {
         let Some(pem) = it.ssh_key.and_then(|k| k.private_key) else { continue };
@@ -300,22 +324,22 @@ pub async fn load_keys(bw: &Bw, session: &secrecy::SecretString) -> Result<Vec<K
     Ok(keys)
 }
 
-pub async fn serve(state: Shared, asks: mpsc::Sender<SignAsk>) -> Result<(), String> {
+pub async fn serve(state: Shared, asks: mpsc::Sender<SignAsk>) -> Result<(), &'static str> {
     serve_at(socket_path()?, state, asks).await
 }
 
-async fn serve_at(path: PathBuf, state: Shared, asks: mpsc::Sender<SignAsk>) -> Result<(), String> {
+async fn serve_at(path: PathBuf, state: Shared, asks: mpsc::Sender<SignAsk>) -> Result<(), &'static str> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = path.parent().ok_or("bad socket path")?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("chmod {}: {e}", dir.display()))?;
+    let dir = path.parent().ok_or("socket_path")?;
+    std::fs::create_dir_all(dir).map_err(|_| "socket_dir")?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|_| "socket_dir")?;
     // Refuse to steal a live socket from another running instance (#25).
     if std::os::unix::net::UnixStream::connect(&path).is_ok() {
-        return Err("another NodWarden SSH agent is already running".into());
+        return Err("already_running");
     }
     let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).map_err(|e| format!("ssh agent socket: {e}"))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("chmod socket: {e}"))?;
+    let listener = UnixListener::bind(&path).map_err(|_| "socket_bind")?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|_| "socket_perms")?;
     let uid = unsafe { libc::getuid() };
     raise_fd_limit();
     // At most this many agent connections at once, so idle ones can't use up the descriptors
@@ -532,11 +556,14 @@ async fn sign(
     let (Some(blob), Some(data), Some(flags)) = (rd.string(), rd.string(), rd.u32()) else {
         return vec![SSH_AGENT_FAILURE];
     };
-    let (key_name, fingerprint) = {
+    let (key_name, fingerprint, generation) = {
         let st = state.lock().await;
         match st.keys.iter().find(|k| k.blob == blob) {
-            Some(k) => (k.name.clone(), k.fingerprint.clone()),
-            None => return vec![SSH_AGENT_FAILURE],
+            // A request no approval could turn into a signature is refused before anyone is
+            // asked: no prompt for nothing, and no Allow window opened by an approval that
+            // signed nothing.
+            Some(k) if can_sign(&k.key, flags) => (k.name.clone(), k.fingerprint.clone(), st.generation),
+            _ => return vec![SSH_AGENT_FAILURE],
         }
     };
     let (purpose, host, user) = classify(&data, bind, &blob);
@@ -553,13 +580,10 @@ async fn sign(
 
     let host_key = if purpose == "login" { bind.host_fp.clone() } else { None };
     let allow_key = allow_key(&fingerprint, &host_key, &user, &purpose, &peer, &bind.via);
+    // Decided now only to route the request (no prompt, no place in the queue). Whether the
+    // window still stands is asked again by the main loop and, last, right before signing.
     let auto = match &allow_key {
-        Some(k) => {
-            let mut st = state.lock().await;
-            let now = Instant::now();
-            st.allowed.retain(|_, (t, _)| *t > now);
-            st.allowed.contains_key(k)
-        }
+        Some(k) => state.lock().await.window_open(k),
         None => false,
     };
 
@@ -586,16 +610,30 @@ async fn sign(
         return vec![SSH_AGENT_FAILURE];
     }
 
-    let st = state.lock().await;
-    let Some(k) = st.keys.iter().find(|k| k.blob == blob) else {
+    // The final approval point. Everything above was decided earlier; End, End all, a window
+    // running out or a lock may have come since. Checked under the lock they take.
+    let mut st = state.lock().await;
+    if !st.may_sign(generation, if auto { allow_key.as_ref() } else { None }) {
         return vec![SSH_AGENT_FAILURE];
-    };
-    let Some(sig) = make_signature(&k.key, &data, flags) else {
+    }
+    let signature = st.keys.iter().find(|k| k.blob == blob).and_then(|k| make_signature(&k.key, &data, flags));
+    let Some(sig) = signature else {
+        // Approved by a person, but nothing was signed: a window that approval opened must
+        // not stay behind for later requests.
+        if !auto && let Some(k) = &allow_key {
+            st.allowed.remove(k);
+        }
         return vec![SSH_AGENT_FAILURE];
     };
     let mut r = vec![SSH2_AGENT_SIGN_RESPONSE];
     put_string(&mut r, &sig);
     r
+}
+
+/// Whether `make_signature` can serve a request with these flags at all. Only RSA can't:
+/// without a SHA-2 flag it would be legacy ssh-rsa (SHA-1), which is refused.
+fn can_sign(key: &PrivateKey, flags: u32) -> bool {
+    !matches!(key.key_data(), KeypairData::Rsa(_)) || flags & (SSH_AGENT_RSA_SHA2_256 | SSH_AGENT_RSA_SHA2_512) != 0
 }
 
 /// Resolves when the peer has closed its end. `readable()` alone also fires spuriously,
@@ -623,11 +661,24 @@ async fn peer_closed(sock: &UnixStream) {
     }
 }
 
-/// Remembers an approval for exactly what was shown. Unidentified requests are never cached.
-pub async fn allow_for(state: &Shared, ask: &SignAsk, until: Instant) {
-    if let Some(key) = ask.allow_key() {
-        let total = until.saturating_duration_since(Instant::now()).as_secs();
-        state.lock().await.allowed.insert(key, (until, total));
+/// Remembers an approval for exactly what was shown (`SignAsk::allow_key`). Unidentified
+/// requests have no key and are never cached.
+pub async fn allow_for(state: &Shared, key: AllowKey, until: Instant) {
+    let total = until.saturating_duration_since(Instant::now()).as_secs();
+    state.lock().await.allowed.insert(key, (until, total));
+}
+
+/// Ends one window: for an approval that never reached the program that asked.
+pub async fn end_window(state: &Shared, key: &AllowKey) {
+    state.lock().await.allowed.remove(key);
+}
+
+/// Whether an Allow window covers this request right now. The main loop asks before it
+/// reports a request as allowed: `SignAsk::auto` is from when the request was queued.
+pub async fn window_open(state: &Shared, ask: &SignAsk) -> bool {
+    match ask.allow_key() {
+        Some(k) => state.lock().await.window_open(&k),
+        None => false,
     }
 }
 
@@ -1054,6 +1105,91 @@ mod tests {
         assert_eq!(w("SHA256:server-a", "deploy"), w("SHA256:server-a", "deploy"));
     }
 
+    /// The check right before a signature: a window that covered the request when it was
+    /// queued does not count if it was ended, ran out, or a lock came in between.
+    #[test]
+    fn final_check_refuses_after_end_expiry_and_lock() {
+        let peer = Some(Peer { pid: 1, start: 1, path: "/bin/zsh".into() });
+        let key = allow_key("SHA256:k", &None, &None, "git signing", &peer, &[]).unwrap();
+        let other = allow_key("SHA256:other", &None, &None, "git signing", &peer, &[]).unwrap();
+        let open = |st: &mut State, k: &AllowKey| st.allowed.insert(k.clone(), (Instant::now() + Duration::from_secs(60), 60));
+        let mut st = State::default();
+        let arrived = st.generation;
+
+        assert!(st.may_sign(arrived, None), "approved by a person: no window is needed");
+        assert!(!st.may_sign(arrived, Some(&key)), "no window was ever open");
+        open(&mut st, &key);
+        assert!(st.may_sign(arrived, Some(&key)), "covered while the window is open");
+        assert!(!st.may_sign(arrived, Some(&other)), "another key's window does not cover it");
+
+        // End all, or End for this window, after the request was queued as allowed.
+        st.end_windows(None);
+        assert!(!st.may_sign(arrived, Some(&key)), "signed after End all");
+        open(&mut st, &key);
+        st.end_windows(Some(&[window_id(&key)]));
+        assert!(!st.may_sign(arrived, Some(&key)), "signed after its window was ended");
+
+        // The window ran out while the request was on its way.
+        st.allowed.insert(key.clone(), (Instant::now(), 60));
+        assert!(!st.may_sign(arrived, Some(&key)), "signed on a window that ran out");
+        assert!(st.allowed.is_empty(), "the window that ran out is dropped");
+
+        // Lock, then unlock: the keys are back, but what arrived before the lock is refused,
+        // whether a window or a person approved it.
+        open(&mut st, &key);
+        st.clear();
+        assert!(!st.may_sign(arrived, Some(&key)) && !st.may_sign(arrived, None), "signed across a lock");
+        let after = st.generation;
+        assert!(st.may_sign(after, None), "a request that arrives after the lock is served");
+        assert!(!st.may_sign(after, Some(&key)), "and the lock ended the window");
+    }
+
+    #[tokio::test]
+    async fn main_loop_sees_the_window_as_it_is_now() {
+        let state: Shared = Default::default();
+        let ask = |auto| {
+            let (reply, _rx) = oneshot::channel();
+            SignAsk {
+                key_name: "k".into(), fingerprint: "SHA256:k".into(), host: None, host_key: None, user: None,
+                purpose: "git signing".into(), peer: Some(Peer { pid: 1, start: 1, path: "/bin/zsh".into() }),
+                chain: Vec::new(), via: Vec::new(), auto, reply,
+            }
+        };
+        // Queued as covered, but no window stands: the stale flag alone allows nothing.
+        assert!(!window_open(&state, &ask(true)).await);
+        let key = ask(false).allow_key().unwrap();
+        allow_for(&state, key.clone(), Instant::now() + Duration::from_secs(60)).await;
+        assert!(window_open(&state, &ask(true)).await);
+        // An approval that never reached the program leaves no window.
+        end_window(&state, &key).await;
+        assert!(!window_open(&state, &ask(true)).await);
+        // What can't have a window never has one.
+        let mut forwarded = ask(true);
+        forwarded.via = vec!["jump".into()];
+        allow_for(&state, key, Instant::now() + Duration::from_secs(60)).await;
+        assert!(!window_open(&state, &forwarded).await);
+    }
+
+    /// A request that can't be signed whatever the answer is refused before anyone is asked.
+    #[tokio::test]
+    async fn unsignable_requests_are_refused_before_asking() {
+        assert!(can_sign(&host_key(), 0), "ed25519 needs no flag");
+        if !std::path::Path::new(SSH_KEYGEN).exists() {
+            eprintln!("no ssh-keygen; RSA part skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nw-cansign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = dir.join("id");
+        keygen(&["-q", "-t", "rsa", "-b", "2048", "-N", "", "-C", "test", "-f", id.to_str().unwrap()]).await;
+        let rsa = PrivateKey::read_openssh_file(&id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!can_sign(&rsa, 0), "legacy ssh-rsa (SHA-1) would be asked for and then fail");
+        assert!(can_sign(&rsa, SSH_AGENT_RSA_SHA2_256) && can_sign(&rsa, SSH_AGENT_RSA_SHA2_512));
+        assert!(make_signature(&rsa, b"data", 0).is_none(), "can_sign and make_signature disagree");
+    }
+
     #[test]
     fn host_label_keeps_the_port() {
         assert_eq!(host_label("[localhost]:2222"), "localhost:2222");
@@ -1219,8 +1355,8 @@ mod tests {
             tokio::spawn(async move {
                 while let Some(a) = rx.recv().await {
                     asked.lock().unwrap().push(a.auto);
-                    if !a.auto {
-                        allow_for(&state, &a, Instant::now() + Duration::from_secs(600)).await;
+                    if !a.auto && let Some(k) = a.allow_key() {
+                        allow_for(&state, k, Instant::now() + Duration::from_secs(600)).await;
                     }
                     let _ = a.reply.send(true);
                 }
