@@ -84,6 +84,15 @@ Turn off Bitwarden Desktop's own SSH agent so only one agent holds your keys.
 3. **Approve or deny.** With **Start biometrics automatically** on, an eligible new request can open Touch ID after two seconds on screen. This approves **once only**. If **Hide names in requests** is on, automatic prompting also needs the separate **Start Touch ID with names hidden** opt-in; the biometric sheet then shows scope, not request details. Cancel to review and retry manually. Face ID and timed approvals require a tap. **Deny request** needs no biometric.
 4. **Check the result.** The Mac checks that the request is still waiting, then performs the operation. For Git, `git verify-commit HEAD` checks the signature when Git has a trusted allowed-signers file configured. Mobile **History**, if enabled, shows approvals from this device confirmed by the Mac—not subsequent uses of a window. A verified Git signature alone doesn’t tell you which device approved it.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="assets/mobile-overview-dark-still.webp">
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/mobile-overview-light-still.webp">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/mobile-overview-dark.webp">
+    <img src="assets/mobile-overview-light.webp" width="650" alt="Git asks the Mac to sign. The paired iPad fetches the offer through the private relay. Touch ID approves once. The iPad returns a signed decision, and the Mac signs the commit with its SSH key.">
+  </picture>
+</p>
+
 **“Mac unreachable”?** Check the network before forgetting the pairing. For Tailscale Serve, connect both devices to the same tailnet and check that the private HTTPS route still forwards to the running relay; the local relay can be healthy while the route is gone. Restore the **same address** and use **Requests → ⋯ → Check now**. USB installation does not provide network access. If NodWarden **quit or restarted** on the Mac, its in-memory pairing is gone: forget the old Mac on mobile and scan a fresh QR. There is no background wake or lock-screen approval.
 
 ## How it works
@@ -138,7 +147,7 @@ sequenceDiagram
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.webp">
     <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.webp">
-    <img alt="NodWarden architecture" src="assets/architecture-light.webp" width="960">
+    <img alt="Two separate encrypted paths: a paired iPhone or iPad exchanges offers and decisions with NodWarden through the private mobile relay. Agents request one vault item from aac-core through the Agent Access relay. Vault access and SSH signing stay on the Mac." src="assets/architecture-light.webp" width="960">
   </picture>
 </p>
 
@@ -162,8 +171,10 @@ flowchart LR
         C -- "session through bw's stdin" --> BW
         N -- "Touch ID unlock (bw or bwbio)" --> D
     end
-    AAC <-- "E2E Noise tunnel via Agent Access relay" --> C
-    M["NodWarden Mobile"] <-- "Encrypted offers and decisions via private mobile relay" --> N
+    AAC <--> AR["Agent Access relay"]
+    AR <-- "Requests and credentials · Noise tunnel" --> C
+    M["NodWarden Mobile · paired iPhone or iPad"] <--> MR["Private mobile relay"]
+    MR <-- "Encrypted offers and decisions" --> N
 ```
 
 </details>
@@ -348,4 +359,4 @@ NodWarden is not affiliated with or endorsed by Bitwarden.
 ## Docs artwork
 
 The README images are rendered from code. `swift docs/diagrams.swift` redraws the static images;
-`docs/animate.sh` redraws the animated overview (needs ImageMagick and `img2webp`).
+`docs/animate.sh` redraws the animated Mac overview. Run `docs/animate.sh mobile` for the mobile animation and reduced-motion stills, or `docs/animate.sh architecture` for the two relay paths (ImageMagick and WebP tools).

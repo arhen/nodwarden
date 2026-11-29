@@ -315,33 +315,72 @@ struct Overview: View {
     }
 }
 
+struct MobileOverview: View {
+    let t: Theme
+    let step: Int
+    let titles = ["Git asks the Mac to sign", "The iPad fetches the offer", "You approve this request", "The iPad sends its decision", "The Mac signs the commit"]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Header(t: t, title: "NodWarden Mobile", subtitle: "Approve on your iPad. Keep the SSH key on your Mac.")
+                .padding(.bottom, 28)
+            HStack(spacing: 10) {
+                Text(String(format: "%02d / 05", step + 1)).font(.system(size: 14, weight: .bold, design: .monospaced)).foregroundStyle(t.sub)
+                Text(titles[step]).font(.system(size: 19, weight: .semibold)).foregroundStyle(t.text)
+            }.padding(.bottom, 24)
+            Card(t: t, icon: "laptopcomputer", tint: blue, title: "NodWarden on Mac",
+                 subtitle: "git commit -S  ·  SSH agent", pill: step == 4 ? "Commit signed" : "Waiting for approval",
+                 kind: step == 4 ? .accent(green) : .accent(blue), width: 490)
+            VLine(t: t, height: 36, label: step < 3 ? "↓  Request" : "↑  Signed decision")
+            Card(t: t, icon: "lock", tint: teal, title: "Private mobile relay",
+                 subtitle: "Forwards encrypted messages, never the SSH key.",
+                 dashed: true, width: 490)
+            VLine(t: t, height: 36, label: step < 3 ? "↓  Offer" : "↑  Allow once")
+            Card(t: t, icon: "ipad", tint: amber, title: "Paired iPad",
+                 subtitle: "Requests tab open  ·  Git signing",
+                 pill: ["Listening", "Request received", "Touch ID  ·  Allow once", "Decision sent", "Confirmed by Mac"][step],
+                 kind: step == 2 ? .accent(amber) : step > 2 ? .accent(green) : .plain, width: 490)
+        }
+        .padding(.vertical, 38).frame(width: 650).background(t.bg)
+    }
+}
+
 struct Architecture: View {
     let t: Theme
     var body: some View {
         VStack(spacing: 0) {
             Header(t: t, title: "NodWarden — Architecture", subtitle: "Who talks to whom, and over which channel")
                 .padding(.bottom, 48)
-            SectionBox(t: t, label: "AGENT SIDE") {
-                Card(t: t, icon: "terminal", tint: orange, title: "aac run", subtitle: "Any agent or script",
-                     pill: "aac run --domain github.com", width: 420, mono: true)
-                    .frame(width: 900)
+            HStack(alignment: .bottom, spacing: 220) {
+                VStack(spacing: 0) {
+                    Card(t: t, icon: "ipad.and.iphone", tint: amber, title: "NodWarden Mobile",
+                         subtitle: "Paired iPhone or iPad", pill: "Signs the approval, not the commit", width: 340)
+                    VLine(t: t, height: 50, dashed: true)
+                    Card(t: t, icon: "lock", tint: teal, title: "Private mobile relay",
+                         subtitle: "End-to-end encrypted", pill: "Offers and decisions", dashed: true, width: 340)
+                    VLine(t: t, height: 50, dashed: true)
+                }
+                VStack(spacing: 0) {
+                    Card(t: t, icon: "terminal", tint: orange, title: "aac run",
+                         subtitle: "Agent or script", pill: "Requests one vault item", width: 340)
+                    VLine(t: t, height: 50, dashed: true)
+                    Card(t: t, icon: "lock", tint: teal, title: "Agent Access relay",
+                         subtitle: "Noise tunnel with paired agent", pill: "Requests and credentials", dashed: true, width: 340)
+                    VLine(t: t, height: 50, dashed: true)
+                }
             }
-            VLine(t: t, height: 50, dashed: true)
-            Card(t: t, icon: "lock", tint: teal, title: "Relay", subtitle: "Zero-knowledge, Noise E2E, PSK-paired",
-                 pill: "ap-proxy", dashed: true, width: 420, mono: true)
-            VLine(t: t, height: 50, dashed: true)
             SectionBox(t: t, label: "YOUR MAC") {
                 VStack(spacing: 0) {
                     HStack(alignment: .center, spacing: 0) {
                         Card(t: t, icon: "hand.raised.fill", tint: amber, title: "NodWarden.app",
-                             subtitle: "Notch UI · Touch ID on Allow", pill: "decide()", width: 340, mono: true)
+                             subtitle: "Local or paired-device approval", pill: "Checks the pending request", width: 340, mono: true)
                         VStack(spacing: 6) {
                             arrow("stdin: decisions, session", right: true)
                             arrow("stdout: metadata, no secrets", right: false)
                         }
                         .frame(width: 220)
                         Card(t: t, icon: "point.3.connected.trianglepath.dotted", tint: teal, title: "aac-core",
-                             subtitle: "ap-client UserClient", pill: "on_credential_request()", width: 340, mono: true)
+                             subtitle: "Agent Access listener · SSH agent", pill: "Releases one item or signs on Mac", width: 340, mono: true)
                     }
                     HStack(spacing: 0) {
                         VLine(t: t, height: 44, label: "bw or bwbio").frame(width: 340)
@@ -413,6 +452,17 @@ struct Wordmark: View {
 }
 
 MainActor.assumeIsolated {
+    if let i = CommandLine.arguments.firstIndex(of: "--architecture") {
+        save(Architecture(t: Theme(dark: CommandLine.arguments[i + 1] == "dark")), CommandLine.arguments[i + 2])
+        return
+    }
+    if let i = CommandLine.arguments.firstIndex(of: "--mobile-frames") {
+        let t = Theme(dark: CommandLine.arguments[i + 1] == "dark")
+        for step in 0..<5 {
+            save(MobileOverview(t: t, step: step), "\(CommandLine.arguments[i + 2])/f\(step)", scale: 2)
+        }
+        return
+    }
     if let i = CommandLine.arguments.firstIndex(of: "--frames") {
         let dark = CommandLine.arguments[i + 1] == "dark"
         frames(dark: dark, fps: 24, dir: CommandLine.arguments[i + 2])
