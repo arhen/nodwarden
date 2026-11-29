@@ -24,7 +24,7 @@ While foregrounded and online, the app waits one second between polls on Request
 
 ## More than one approver
 
-In **Mac notch → ⚙ → Mobile**, use **Add device** and a fresh QR and comparison code for each iPhone or iPad. Each pairing has its own relay room, keys, sequence and tickets. Up to four devices can be paired. **Rename** sets a local label (1–40 visible characters); **Disconnect** revokes only that row. Both actions require Mac Touch ID. The numbered row identifies the device even when labels are masked. “Relay connected” describes the Mac listener, not whether the iPad app is open.
+In **Mac notch → ⚙ → Mobile**, use **Add device** and a fresh QR and comparison code for each iPhone or iPad. Each pairing has its own relay room, keys, sequence and tickets. Up to four devices can be paired. From the device’s **⋯** menu, **Rename** sets a local label (1–40 visible characters); **Disconnect** revokes only that row. Both actions require Mac Touch ID. The numbered row identifies the device even when labels are masked. “Relay connected” describes the Mac listener, not whether the iPad app is open.
 
 Any paired device or the notch can answer. Only the first valid decision received for the live request goes to the core. Starting biometrics on one device does not block the others. If another device answers first, an open Requests screen drops the old card; a device showing a biometric sheet checks about once per second and cancels the sheet on a stale offer or failed check. A late tap or fingerprint cannot act on the next request. A backgrounded or closed app receives no push; when reopened it fetches current state. Only the approving device can retrieve its Mac-confirmed receipt, and a Deny does not create an approval history entry.
 

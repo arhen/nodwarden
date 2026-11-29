@@ -24,6 +24,7 @@ private struct MobileDeviceList: View {
     @ObservedObject var peers: MobilePeers
     @ObservedObject var host: ApproverHost
     @State private var editing: ApproverHost?
+    @State private var savedDevice: Int?
     @State private var name = ""
     @State private var adding = false
     @State private var largeQR = false
@@ -47,11 +48,11 @@ private struct MobileDeviceList: View {
         VStack(alignment: .leading, spacing: 7) {
             switch step {
             case .devices, .paired:
-                SectionLabel(text: "Paired devices") {
+                SectionLabel(text: peers.devices.isEmpty ? "Paired devices" : "Paired devices · \(peers.devices.count)/\(MobilePeers.limit)") {
                     if peers.devices.count < MobilePeers.limit {
                         AddLink(title: "Add device") {
                             editing = nil; choices = nil; relay = ""; editingRelay = false; error = nil; adding = true
-                        }.disabled(prompt != nil)
+                        }.disabled(prompt != nil || editing != nil)
                     }
                 }
                 if peers.devices.isEmpty {
@@ -63,23 +64,25 @@ private struct MobileDeviceList: View {
                     Card {
                         VStack(spacing: 0) {
                             ForEach(peers.devices, id: \.number) { device in
-                                MobilePeerRow(device: device, rename: {
-                                    editing = device; name = ""; error = nil
-                                }, disconnect: {
-                                    authenticate("disconnect mobile device \(device.number)") {
-                                        peers.disconnect(device); editing = nil
-                                    }
-                                })
+                                if device !== peers.devices.first { RowDivider() }
+                                if editing === device {
+                                    renameEditor(device)
+                                } else {
+                                    MobilePeerRow(device: device, justRenamed: savedDevice == device.number, rename: {
+                                        savedDevice = nil
+                                        name = Settings.shared.maskLists ? "" : device.label ?? ""
+                                        editing = device; error = nil
+                                    }, disconnect: {
+                                        authenticate("disconnect mobile device \(device.number)") {
+                                            peers.disconnect(device)
+                                        }
+                                    }).disabled(editing != nil)
+                                }
                             }
                         }.disabled(prompt != nil)
                     }
-                    if editing != nil {
-                        NotchInputRow(placeholder: "New device name", text: $name, submit: saveName) {
-                            Button("Cancel") { self.editing = nil; error = nil }
-                            Button("Save", action: saveName)
-                        }.disabled(prompt != nil)
-                    }
-                    Text("Up to four devices. Paired until NodWarden quits.").padding(.horizontal, 4)
+                    .id(core.promptEpoch)
+                    Text("Pairings end when NodWarden quits.").padding(.horizontal, 4)
                 }
                 if let error { Text(error).foregroundStyle(.orange) }
             case .relay:
@@ -170,6 +173,11 @@ private struct MobileDeviceList: View {
         }
         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.65))
         .allowsHitTesting(preview == nil)
+        .task(id: savedDevice) {
+            guard savedDevice != nil else { return }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            savedDevice = nil
+        }
         .onChange(of: host.invitation) { old, new in
             largeQR = false
             entered = ""
@@ -228,12 +236,34 @@ private struct MobileDeviceList: View {
         }
     }
 
+    private func endRename() {
+        islandPanel()?.endFieldEditing()
+        editing = nil; name = ""; error = nil
+    }
+
+    private func renameEditor(_ device: ApproverHost) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Rename device \(device.number)").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Spacer()
+                Button("Cancel", action: endRename).buttonStyle(.plain)
+            }
+            NotchInputRow(placeholder: "Device name", text: $name, submit: saveName, fieldLabel: "Name for device \(device.number)") {
+                Button("Save", action: saveName).buttonStyle(Pill(.primary, height: 32))
+                    .disabled(MobilePeers.validName(name) == nil)
+            }
+        }
+        .padding(10)
+        .onExitCommand { if prompt == nil { endRename() } }
+    }
+
     private func saveName() {
-        guard let editing else { return }
-        let proposed = name
+        guard let editing, let proposed = MobilePeers.validName(name) else { return }
         authenticate("rename mobile device \(editing.number)") {
-            if peers.rename(editing, to: proposed) { self.editing = nil; name = "" }
-            else { error = "Use 1–40 visible characters for the device name." }
+            if peers.rename(editing, to: proposed) {
+                savedDevice = editing.number
+                endRename()
+            } else { error = "Device is no longer paired." }
         }
     }
 
@@ -288,14 +318,33 @@ private struct MobileDeviceList: View {
 
 private struct MobilePeerRow: View {
     @ObservedObject var device: ApproverHost
+    let justRenamed: Bool
     let rename, disconnect: () -> Void
+    @ObservedObject private var settings = Settings.shared
+    @State private var revealed = false
 
     var body: some View {
-        Row(symbol: "ipad.and.iphone", title: device.label ?? "Device \(device.number)",
-            sub: "#\(device.number) · " + (device.reachable ? "Relay connected" : "Relay reconnecting"),
-            hidden: device.label != nil && Settings.shared.maskLists) {
-            Button("Rename", action: rename).buttonStyle(.plain)
-            DangerLink(title: "Disconnect", help: "Disconnect device \(device.number)", action: disconnect)
+        let fallback = "Device \(device.number)"
+        let hide = settings.maskLists && device.label != nil && !revealed
+        let status = device.reachable ? "Relay connected" : "Reconnecting to relay"
+        let detail = hide ? status + " · Name hidden" : device.label == nil ? status : "\(fallback) · \(status)"
+        Row(symbol: "ipad.and.iphone", title: hide ? fallback : device.label ?? fallback,
+            sub: justRenamed ? (hide ? "Name saved · Use ⋯ to show it" : "Name saved") : detail) {
+            Menu {
+                if settings.maskLists && device.label != nil {
+                    Button(revealed ? "Hide name" : "Show name") { revealed.toggle() }
+                    Divider()
+                }
+                Button("Rename…", action: rename)
+                Divider()
+                Button("Disconnect…", role: .destructive, action: disconnect)
+            } label: {
+                Image(systemName: "ellipsis.circle").font(.system(size: 16)).frame(width: 28, height: 28)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help("Actions for device \(device.number)").accessibilityLabel("Actions for device \(device.number)")
         }
+        .onChange(of: settings.maskLists) { _, _ in revealed = false }
+        .onDisappear { revealed = false }
     }
 }

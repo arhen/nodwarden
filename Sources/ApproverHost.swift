@@ -22,10 +22,14 @@ import Foundation
         return true
     }
 
-    func rename(_ host: ApproverHost, to input: String) -> Bool {
+    static func validName(_ input: String) -> String? {
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard devices.contains(where: { $0 === host }), !name.isEmpty, name.unicodeScalars.count <= 40,
-              ApprovalOffer.display(name, limit: 40) == name else { return false }
+        guard !name.isEmpty, name.unicodeScalars.count <= 40, ApprovalOffer.display(name, limit: 40) == name else { return nil }
+        return name
+    }
+
+    func rename(_ host: ApproverHost, to input: String) -> Bool {
+        guard devices.contains(where: { $0 === host }), let name = Self.validName(input) else { return false }
         host.label = name
         return true
     }
