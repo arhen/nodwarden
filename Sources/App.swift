@@ -75,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.core.lock()
             MainActor.assumeIsolated {
-                ApproverHost.shared.stop()
+                MobilePeers.shared.stop()
             }
         }
         startIdleLock()

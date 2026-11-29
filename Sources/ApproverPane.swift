@@ -11,7 +11,20 @@ enum MobileStep {
 struct ApproverPane: View {
     @ObservedObject var core: Core
     var preview: MobileStep?
-    @ObservedObject private var host = ApproverHost.shared
+    @ObservedObject private var peers = MobilePeers.shared
+
+    var body: some View {
+        MobileDeviceList(core: core, preview: preview, peers: peers, host: peers.draft)
+    }
+}
+
+private struct MobileDeviceList: View {
+    @ObservedObject var core: Core
+    var preview: MobileStep?
+    @ObservedObject var peers: MobilePeers
+    @ObservedObject var host: ApproverHost
+    @State private var editing: ApproverHost?
+    @State private var name = ""
     @State private var adding = false
     @State private var largeQR = false
     @State private var relay = ""
@@ -25,24 +38,50 @@ struct ApproverPane: View {
 
     private var step: MobileStep {
         if let preview { return preview }
-        if host.paired { return .paired }
         if let invite = host.invitation { return host.awaitingCode ? .compare("") : .scan(invite, large: largeQR) }
-        return adding ? .relay : .devices
+        if adding { return .relay }
+        return peers.devices.isEmpty ? .devices : .paired
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             switch step {
-            case .devices:
-                SectionLabel(text: "Paired device") {
-                    AddLink(title: "Add device") {
-                        choices = nil; relay = ""; editingRelay = false; error = nil; adding = true
+            case .devices, .paired:
+                SectionLabel(text: "Paired devices") {
+                    if peers.devices.count < MobilePeers.limit {
+                        AddLink(title: "Add device") {
+                            editing = nil; choices = nil; relay = ""; editingRelay = false; error = nil; adding = true
+                        }.disabled(prompt != nil)
                     }
                 }
-                Card {
-                    Row(symbol: "ipad.and.iphone", title: "No device paired",
-                        sub: "Approve requests from an iPhone or iPad") { EmptyView() }
+                if peers.devices.isEmpty {
+                    Card {
+                        Row(symbol: "ipad.and.iphone", title: "No device paired",
+                            sub: "Approve requests from an iPhone or iPad") { EmptyView() }
+                    }
+                } else {
+                    Card {
+                        VStack(spacing: 0) {
+                            ForEach(peers.devices, id: \.number) { device in
+                                MobilePeerRow(device: device, rename: {
+                                    editing = device; name = ""; error = nil
+                                }, disconnect: {
+                                    authenticate("disconnect mobile device \(device.number)") {
+                                        peers.disconnect(device); editing = nil
+                                    }
+                                })
+                            }
+                        }.disabled(prompt != nil)
+                    }
+                    if editing != nil {
+                        NotchInputRow(placeholder: "New device name", text: $name, submit: saveName) {
+                            Button("Cancel") { self.editing = nil; error = nil }
+                            Button("Save", action: saveName)
+                        }.disabled(prompt != nil)
+                    }
+                    Text("Up to four devices. Paired until NodWarden quits.").padding(.horizontal, 4)
                 }
+                if let error { Text(error).foregroundStyle(.orange) }
             case .relay:
                 SectionLabel(text: "Add a device") {
                     Button("Cancel", action: cancel).buttonStyle(.plain)
@@ -127,13 +166,6 @@ struct ApproverPane: View {
                         actions("Pair", ready: preview != nil || LinkCipher.canonicalCode(entered) != nil, action: pair)
                     }.padding(12)
                 }
-            case .paired:
-                SectionLabel(text: "Paired device") { EmptyView() }
-                Card {
-                    Row(symbol: "ipad.and.iphone", title: "iPhone or iPad", sub: host.reachable ? "Paired · listening" : "Paired · reconnecting") { EmptyView() }
-                }
-                Text("Paired until NodWarden quits.").padding(.horizontal, 4)
-                DangerLink(title: "Disconnect device", help: "Stop accepting decisions from this device", action: cancel)
             }
         }
         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.65))
@@ -151,7 +183,6 @@ struct ApproverPane: View {
             if !host.paired { cancel() }
         }
         .onChange(of: entered) { _, typed in if typed.count > 32 { entered = String(typed.prefix(32)) } }
-        .onChange(of: host.paired) { _, paired in if paired { adding = false; error = nil } }
         .onDisappear {
             prompt?.invalidate(); prompt = nil
             if !host.paired && preview == nil { host.stop() }
@@ -188,8 +219,21 @@ struct ApproverPane: View {
         guard let code = LinkCipher.canonicalCode(entered) else {
             error = "Enter all five groups shown on the device."; return
         }
+        guard let invite = host.invitation else { return }
         authenticate("pair the device whose code you typed") {
-            if host.confirm(code), let url = host.invitation?.relay { lastRelay = url.absoluteString }
+            if peers.pair(host, invitation: invite, code: code) {
+                lastRelay = invite.relay.absoluteString
+                adding = false; entered = ""; error = nil
+            }
+        }
+    }
+
+    private func saveName() {
+        guard let editing else { return }
+        let proposed = name
+        authenticate("rename mobile device \(editing.number)") {
+            if peers.rename(editing, to: proposed) { self.editing = nil; name = "" }
+            else { error = "Use 1–40 visible characters for the device name." }
         }
     }
 
@@ -209,14 +253,14 @@ struct ApproverPane: View {
             error = "Enter an HTTPS address without a path or credentials."; return
         }
         authenticate("show a pairing code for a mobile device") {
-            do { try host.start(relay: url, core: core) } catch { self.error = "Cannot start pairing." }
+            do { try peers.start(relay: url, core: core) } catch { self.error = "Cannot start pairing." }
         }
     }
 
     private func cancel() {
         prompt?.invalidate(); prompt = nil
-        adding = false; error = nil; entered = ""
-        host.stop()
+        adding = false; error = nil; entered = ""; editing = nil; name = ""
+        if !host.paired { host.stop() }
     }
 
     private func authenticate(_ reason: String, then action: @escaping () -> Void) {
@@ -239,5 +283,19 @@ struct ApproverPane: View {
         guard let image = filter.outputImage,
               let cg = CIContext().createCGImage(image, from: image.extent) else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+}
+
+private struct MobilePeerRow: View {
+    @ObservedObject var device: ApproverHost
+    let rename, disconnect: () -> Void
+
+    var body: some View {
+        Row(symbol: "ipad.and.iphone", title: device.label ?? "Device \(device.number)",
+            sub: "#\(device.number) · " + (device.reachable ? "Relay connected" : "Relay reconnecting"),
+            hidden: device.label != nil && Settings.shared.maskLists) {
+            Button("Rename", action: rename).buttonStyle(.plain)
+            DangerLink(title: "Disconnect", help: "Disconnect device \(device.number)", action: disconnect)
+        }
     }
 }

@@ -1,12 +1,56 @@
 import CryptoKit
 import Foundation
 
+@MainActor final class MobilePeers: ObservableObject {
+    static let shared = MobilePeers()
+    static let limit = 4
+    @Published private(set) var devices: [ApproverHost] = []
+    @Published private(set) var draft = ApproverHost()
+    private var nextNumber = 1
+
+    func start(relay: URL, core: Core) throws {
+        guard devices.count < Self.limit, draft.invitation == nil else { throw LinkError.unavailable }
+        try draft.start(relay: relay, core: core)
+    }
+
+    func pair(_ host: ApproverHost, invitation: Invitation, code: String) -> Bool {
+        guard host === draft, host.invitation == invitation, devices.count < Self.limit, host.confirm(code) else { return false }
+        host.number = nextNumber
+        nextNumber += 1
+        devices.append(host)
+        draft = ApproverHost()
+        return true
+    }
+
+    func rename(_ host: ApproverHost, to input: String) -> Bool {
+        let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard devices.contains(where: { $0 === host }), !name.isEmpty, name.unicodeScalars.count <= 40,
+              ApprovalOffer.display(name, limit: 40) == name else { return false }
+        host.label = name
+        return true
+    }
+
+    func disconnect(_ host: ApproverHost) {
+        guard devices.contains(where: { $0 === host }) else { return }
+        host.stop()
+        devices.removeAll { $0 === host }
+    }
+
+    func stop() {
+        draft.stop()
+        for host in devices { host.stop() }
+        devices.removeAll()
+    }
+}
+
 /// Trust belongs to this running Mac app, not a user-writable preferences file.
 @MainActor final class ApproverHost: ObservableObject {
     /// Why an invitation ended without pairing.
     enum Failure: Equatable { case expired, mismatch, contention }
 
-    static let shared = ApproverHost()
+    fileprivate(set) var number = 0
+    @Published fileprivate(set) var label: String?
+    private var submittedTickets: [UUID] = []
     @Published private(set) var invitation: Invitation?
     /// One device has answered and the owner must now type the code that device shows. The
     /// candidate's own code is never published, so there is nothing on this Mac to copy or agree to.
@@ -17,7 +61,6 @@ import Foundation
     @Published private(set) var failure: Failure?
     private var candidate: (device: Data, signing: Data, code: String)?
     private var ticket: (request: CredRequest, offer: ApprovalOffer, bytes: Data)?
-    private var submitted: CredRequest?
     private var listener: Task<Void, Never>?
     private var lastSequence: UInt64 = 0
     private let hostName = Host.current().localizedName ?? "Mac"
@@ -38,7 +81,7 @@ import Foundation
                 do {
                     let (data, http) = try await RelayHTTP.exchange(invite.room.appendingPathComponent("next"), bearer: secret.bearer)
                     try Task.checkCancellation()
-                    reachable = true
+                    if !reachable { reachable = true }
                     failures = 0
                     guard !data.isEmpty, let id = http.value(forHTTPHeaderField: "X-Exchange"),
                           id.utf8.count == 32, id.allSatisfy(\.isHexDigit) else {
@@ -101,7 +144,7 @@ import Foundation
         candidate = nil
         awaitingCode = false
         ticket = nil
-        submitted = nil
+        submittedTickets.removeAll()
         paired = false
         reachable = false
         failure = nil
@@ -116,7 +159,7 @@ import Foundation
         let known = candidate?.device == cipher.device && candidate?.signing == call.signingKey
         let authenticated = paired && known
         func reply(_ status: HostReply.Status, _ bytes: Data? = nil) -> HostReply {
-            let receipts = authenticated ? call.awaitingReceipts?.prefix(32).filter(core.approvedMobileTickets.contains) : nil
+            let receipts = authenticated ? call.awaitingReceipts?.prefix(32).filter { submittedTickets.contains($0) && core.approvedMobileTickets.contains($0) } : nil
             return HostReply(nonce: call.nonce, status: status, offer: bytes, approvedTickets: receipts)
         }
         let key = try? P256.Signing.PublicKey(x963Representation: call.signingKey)
@@ -135,9 +178,14 @@ import Foundation
         }
         guard known, let key else { return reply(.refused) }
         guard core.state == .unlocked else { ticket = nil; return reply(.locked) }
-        guard let r = core.queue.first, r.arrived.addingTimeInterval(r.timeout) > now, submitted != r else {
+        guard let r = core.queue.first, r.arrived.addingTimeInterval(r.timeout) > now else {
+            let hadOffer = ticket != nil
             ticket = nil
-            return reply(call.ticket == nil ? .idle : .handled)
+            return reply(call.ticket == nil && !hadOffer ? .idle : .handled)
+        }
+        guard core.submitted != r else {
+            ticket = nil
+            return reply(.handled)
         }
         let eligible = Settings.shared.offerWindows && (r.ssh?.canRemember ?? true) && r.ssh?.via == nil
         if let id = call.ticket {
@@ -152,10 +200,13 @@ import Foundation
                 guard let raw = call.signature, let sig = try? P256.Signing.ECDSASignature(derRepresentation: raw),
                       key.isValidSignature(sig, for: ApprovalOffer.signingBytes(t.bytes, minutes: call.minutes)) else { return reply(.refused) }
             }
-            submitted = r
             ticket = nil
-            core.decide(r, call.deny ? "deny" : call.minutes == nil ? "approve" : "approve_for",
-                        minutes: call.minutes, mobile: id)
+            guard core.decide(r, call.deny ? "deny" : call.minutes == nil ? "approve" : "approve_for",
+                              minutes: call.minutes, mobile: id) else { return reply(.handled) }
+            if !call.deny {
+                submittedTickets.append(id)
+                if submittedTickets.count > Core.historyLimit { submittedTickets.removeFirst() }
+            }
             // Acknowledges submission only. The Rust core still owns cancellation, expiry and release.
             return reply(.sent)
         }

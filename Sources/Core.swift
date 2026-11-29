@@ -7,6 +7,7 @@ import SwiftUI
 final class Core: ObservableObject {
     @Published var state: VaultState = .starting
     @Published var queue: [CredRequest] = []
+    @Published private(set) var submitted: CredRequest?
     @Published var outcome: Outcome?
     @Published var unlocking = false
     /// Touch ID went through; the vault is opening (reading the SSH keys). Shown at once, so
@@ -131,6 +132,7 @@ final class Core: ObservableObject {
                 self.relayNote = nil
                 for r in self.queue { self.flash(.cancelled(r.title)) }
                 self.queue.removeAll()
+                self.submitted = nil
                 self.windows.removeAll()
                 if case .offline = self.state {} else {
                     self.state = .offline(proc.terminationStatus == 0 ? "listener stopped" : "listener exited (\(proc.terminationStatus))")
@@ -301,6 +303,7 @@ final class Core: ObservableObject {
             let label = shown?.title
                 ?? Display.field((e["domain"] as? String) ?? (e["query"] as? String) ?? "")
             queue.removeAll { $0.id == id }
+            if submitted?.id == id { submitted = nil }
             let about = e["about"] as? [String: Any]
             let ticket = (about?["mobile"] as? String).flatMap(UUID.init(uuidString:))
             record(id: id, outcome: e["outcome"] as? String, shown: shown, about: about, mobile: ticket != nil)
@@ -432,11 +435,15 @@ final class Core: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: w)
     }
 
-    func decide(_ r: CredRequest, _ decision: String, minutes: Int? = nil, mobile: UUID? = nil) {
+    @MainActor @discardableResult
+    func decide(_ r: CredRequest, _ decision: String, minutes: Int? = nil, mobile: UUID? = nil) -> Bool {
+        guard state == .unlocked, queue.first == r, submitted != r, r.arrived.addingTimeInterval(r.timeout) > .now else { return false }
+        submitted = r
         var obj: [String: Any] = ["op": "decide", "id": r.id, "decision": decision]
         if let minutes { obj["minutes"] = minutes }
         if let mobile { obj["mobile"] = mobile.uuidString }
         send(obj)
+        return true
     }
 
     /// Touch ID via Bitwarden Desktop. Tries the official `bw unlock` first, then `bwbio`.

@@ -224,6 +224,9 @@ struct IslandView: View {
         // A lock (idle, sleep, screen, another user) ends a waiting prompt even if the core is
         // slow to take the request away.
         .onChange(of: core.promptEpoch) { _, _ in cancelPrompt() }
+        .onChange(of: core.submitted) { _, request in
+            if request != nil { cancelPrompt() }
+        }
         .onChange(of: current?.id) { old, id in
             cancelPrompt()
             revealedRequest = nil
@@ -530,7 +533,7 @@ struct IslandView: View {
 
     /// `auto` is the prompt that starts by itself when a request appears; anything else is a click.
     func approve(_ r: CredRequest, minutes m: Int?, auto: Bool = false) {
-        guard !confirming else { return }
+        guard !confirming, core.submitted != r else { return }
         // A click right after the request changed was meant for the previous one (#14).
         guard auto || Date().timeIntervalSince(shownAt) > 0.6 else { return }
         confirming = true
@@ -555,13 +558,9 @@ struct IslandView: View {
                 core.decide(r, "approve_for", minutes: m)
                 return
             }
-            // Let the red fill finish, then release.
             granted = r.id
             NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                guard core.queue.contains(where: { $0.id == r.id }) else { return }
-                core.decide(r, "approve")
-            }
+            core.decide(r, "approve")
         }
     }
 

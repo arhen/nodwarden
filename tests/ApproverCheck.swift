@@ -7,6 +7,7 @@ import Foundation
 @main enum ApproverCheck {
     @MainActor static func main() throws {
         try MacPrivacyCheck.run()
+        try checkMultipleApprovers()
         checkPaste()
         let serve = #"""
         {"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true},"8080":{"HTTP":true}},
@@ -82,7 +83,7 @@ import Foundation
         fresh.observed(nil, idle: true); fresh.observed(a.ticket)
         precondition(!fresh.begin(displayed: a, current: a, automatic: true, touchID: false))
         precondition(fresh.begin(displayed: a, current: a, automatic: true, touchID: true), "first poll can be empty")
-        let core = Core(), host = ApproverHost.shared
+        let core = Core(), host = ApproverHost()
         let relay = URL(string: "https://example.invalid")!
         try host.start(relay: relay, core: core)
         defer { host.stop() }
@@ -284,7 +285,7 @@ import Foundation
         let justInTime = renewed.deadline.addingTimeInterval(-1)
         precondition(answer(delayed, at: justInTime).status == .sent, "late but before the deadline is still the owner's decision")
         precondition(answer(delayed, at: justInTime).status == .handled, "a ticket is spent on first use")
-        precondition(answer(poll, at: justInTime).status == .idle && answer(poll, at: justInTime).offer == nil)
+        precondition(answer(poll, at: justInTime).status == .handled && answer(poll, at: justInTime).offer == nil)
         // The request's own expiry binds too.
         let brief = CredRequest(id: 5, title: "Brief", detail: "Read", device: "Agent", arrived: t0, timeout: 30)
         core.queue = [brief]
@@ -317,6 +318,84 @@ import Foundation
         precondition(ApprovalOffer.display("abc", limit: 2) == "ab…" && ApprovalOffer.display("a\tb", limit: 2) == "a…")
         print("Passed: manual biometric retry, paste routing, v2 invitations, typed-code pairing, mismatch and contention resets, "
               + "signed durations, history origin, receipts, lock, replay, late delivery and display text.")
+    }
+
+    @MainActor private static func checkMultipleApprovers() throws {
+        let peers = MobilePeers(), core = Core(), relay = URL(string: "https://example.invalid")!
+        defer { peers.stop() }
+        core.state = .unlocked
+
+        typealias Peer = (host: ApproverHost, cipher: LinkCipher, signer: P256.Signing.PrivateKey)
+        func pair() throws -> Peer {
+            try peers.start(relay: relay, core: core)
+            let host = peers.draft, invite = host.invitation!
+            let pad = Curve25519.KeyAgreement.PrivateKey(), signer = P256.Signing.PrivateKey()
+            let cipher = try LinkCipher(Curve25519.KeyAgreement.PrivateKey(), peer: pad.publicKey.rawRepresentation, isHost: true)
+            let poll = DeviceCall(nonce: UUID(), signingKey: signer.publicKey.x963Representation)
+            precondition(host.answer(poll, cipher: cipher, core: core).status == .pairing)
+            precondition(peers.pair(host, invitation: invite, code: cipher.comparison(poll.signingKey)))
+            return (host, cipher, signer)
+        }
+        func call(_ p: Peer, _ call: DeviceCall? = nil) -> HostReply {
+            p.host.answer(call ?? DeviceCall(nonce: UUID(), signingKey: p.signer.publicKey.x963Representation), cipher: p.cipher, core: core)
+        }
+        let a = try pair(), b = try pair()
+        precondition(a.host.invitation?.room != b.host.invitation?.room && a.host.number != b.host.number)
+        precondition(peers.rename(a.host, to: "Studio iPad") && a.host.label == "Studio iPad" && b.host.label == nil)
+        precondition(!peers.rename(a.host, to: "bad\u{202E}name") && !peers.rename(a.host, to: " "))
+        for (id, denyFirst) in [false, true].enumerated() {
+            let r = CredRequest(id: id, title: "Fixture", detail: "Read", device: "Test", arrived: .now, timeout: 60)
+            core.queue = [r]
+            let ar = call(a), br = call(b), ab = ar.offer!, bb = br.offer!
+            let ao = try JSONDecoder().decode(ApprovalOffer.self, from: ab), bo = try JSONDecoder().decode(ApprovalOffer.self, from: bb)
+            precondition(ao.ticket != bo.ticket)
+            precondition(!Inbox.stillPending(ar, bytes: bb, deadline: bo.deadline))
+            precondition(!Inbox.stillPending(br, bytes: bb, deadline: bo.deadline, now: bo.deadline))
+            let crossed = DeviceCall(nonce: UUID(), signingKey: b.signer.publicKey.x963Representation,
+                                     ticket: ao.ticket, deny: true)
+            precondition(call(b, crossed).status == .handled, "no cross-device ticket reuse")
+            let allow = DeviceCall(nonce: UUID(), signingKey: a.signer.publicKey.x963Representation, ticket: ao.ticket,
+                                   signature: try a.signer.signature(for: ApprovalOffer.signingBytes(ab)).derRepresentation)
+            let deny = DeviceCall(nonce: UUID(), signingKey: b.signer.publicKey.x963Representation, ticket: bo.ticket, deny: true)
+            let open = Inbox()
+            try open.receivePoll(br)
+            precondition(open.canDecide && Inbox.stillPending(br, bytes: bb, deadline: bo.deadline))
+            precondition((denyFirst ? call(b, deny) : call(a, allow)).status == .sent)
+            precondition((denyFirst ? call(a, allow) : call(b, deny)).status == .handled)
+            precondition(!core.decide(r, "approve"), "Mac cannot override mobile while waiting for Rust")
+            let status = call(b)
+            precondition(!Inbox.stillPending(status, bytes: bb, deadline: bo.deadline))
+            try open.receivePoll(status)
+            precondition(!open.canDecide && open.offer == nil && open.message == Inbox.noLongerPending)
+            let winner = denyFirst ? bo.ticket : ao.ticket
+            core.handle(["ev": "resolved", "id": id, "outcome": denyFirst ? "denied" : "approved",
+                         "about": ["kind": "secret", "title": "Fixture", "sub": "Test", "mobile": winner.uuidString]])
+            func receipts(_ peer: Peer) -> [UUID]? {
+                call(peer, DeviceCall(nonce: UUID(), signingKey: peer.signer.publicKey.x963Representation,
+                                      awaitingReceipts: [ao.ticket, bo.ticket])).approvedTickets
+            }
+            precondition(receipts(a) == (denyFirst ? [] : [ao.ticket]) && receipts(b) == [])
+            let reopened = Inbox()
+            try reopened.receivePoll(call(b))
+            precondition(reopened.offer == nil && reopened.history.isEmpty && reopened.message == nil)
+        }
+
+        core.queue = [CredRequest(id: 9, title: "Next", detail: "Read", device: "Test", arrived: .now, timeout: 60)]
+        let pending = call(b).offer!
+        let ticket = try JSONDecoder().decode(ApprovalOffer.self, from: pending).ticket
+        precondition(core.decide(core.queue[0], "deny"))
+        precondition(call(b, DeviceCall(nonce: UUID(), signingKey: b.signer.publicKey.x963Representation, ticket: ticket, deny: true)).status == .handled)
+        try peers.start(relay: relay, core: core)
+        peers.draft.stop()
+        precondition(call(a).status != .refused && call(b).status != .refused)
+        _ = try pair(); _ = try pair()
+        do { try peers.start(relay: relay, core: core); preconditionFailure("device limit not enforced") } catch LinkError.unavailable {}
+        peers.disconnect(a.host)
+        precondition(call(a).status == .refused && call(b).status != .refused && !peers.rename(a.host, to: "Removed"))
+        _ = try pair()
+        peers.stop()
+        precondition(peers.devices.isEmpty && call(b).status == .refused)
+        print("Passed: independent pairings, rename, limit, disconnect, Mac/mobile and mobile/mobile races, stale prompts, reopen and private receipts.")
     }
 
     @MainActor private static func checkPaste() {

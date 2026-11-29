@@ -82,7 +82,7 @@ struct ApproverView: View {
         .confirmationDialog("Forget this Mac on this device?", isPresented: $removing) {
             Button("Forget Mac", role: .destructive) { inbox.forget() }
         } message: {
-            Text("Deletes this device’s key. To end trust on the Mac immediately, choose Mobile → Disconnect device there.")
+            Text("Deletes this device’s key. To end trust on the Mac immediately, choose Disconnect beside this device in the Mac’s Mobile tab.")
         }
         .sheet(isPresented: $scanning) {
             NavigationStack {

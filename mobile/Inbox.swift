@@ -80,6 +80,7 @@ struct MobilePrompt {
     }
     private var worker: Task<Void, Never>?
     private var biometric: LAContext?
+    private var promptMonitor: Task<Void, Never>?
     private var generation = UUID()
     private var active = false
     private var interactive = false
@@ -143,6 +144,8 @@ struct MobilePrompt {
         generation = UUID()
         worker?.cancel()
         worker = nil
+        promptMonitor?.cancel()
+        promptMonitor = nil
         biometric?.invalidate()
         biometric = nil
         busy = false
@@ -151,6 +154,12 @@ struct MobilePrompt {
         status = nil
         offline = false
     }
+    static let noLongerPending = "That request is no longer pending. It may have been handled elsewhere or expired."
+
+    static func stillPending(_ reply: HostReply, bytes: Data, deadline: Date, now: Date = .now) -> Bool {
+        reply.status == .review && reply.offer == bytes && deadline > now
+    }
+
     func receivePoll(_ r: HostReply, now: Date = .now) throws {
         if let ids = r.approvedTickets, !ids.isEmpty {
             let confirmed = unconfirmed.filter { ids.contains($0.id) }
@@ -163,11 +172,16 @@ struct MobilePrompt {
         let valid = r.status == .review && next?.safeToDisplay == true && (next?.deadline ?? .distantPast) > now
         let live = valid ? next : nil
         let payload = valid ? r.offer : nil
+        let previous = offer
         if bytes != payload { bytes = payload }
         if offer != live { offer = live }
         if interactive && viewingRequests { prompt.observed(live?.ticket, idle: r.status == .idle) }
         else { interrupt() }
-        if let live, live.ticket != prompt.lastAttempt, message != nil { message = nil }
+        if let previous, live == nil, (r.status == .idle || r.status == .handled), previous.deadline > now {
+            message = Self.noLongerPending
+        } else if let live, live != previous, live.ticket != prompt.lastAttempt, message != nil {
+            message = nil
+        }
         if status != r.status { status = r.status }
         if offline { offline = false }
     }
@@ -220,14 +234,40 @@ struct MobilePrompt {
         busy = true
         biometric = ctx
         worker = Task {
+            guard generation == g, active, !Task.isCancelled else { return }
             var submitting = false
+            var interrupted: String?
+            let monitor: Task<Void, Never>? = deny ? nil : Task {
+                do {
+                    while !Task.isCancelled {
+                        try await Task.sleep(for: .seconds(1))
+                        guard generation == g, active else { return }
+                        let r = try await exchange(DeviceCall(nonce: UUID(), signingKey: device.signingPublic), device)
+                        try Task.checkCancellation()
+                        guard generation == g else { return }
+                        guard Self.stillPending(r, bytes: bytes, deadline: offer.deadline) else {
+                            interrupted = Self.noLongerPending
+                            ctx.invalidate()
+                            return
+                        }
+                    }
+                } catch {
+                    guard !Task.isCancelled, generation == g else { return }
+                    interrupted = "Couldn’t check the request. No decision sent."
+                    ctx.invalidate()
+                }
+            }
+            promptMonitor = monitor
             defer {
+                monitor?.cancel()
                 if generation == g {
+                    promptMonitor = nil
                     busy = false
                     ctx.invalidate()
                     biometric = nil
                     self.bytes = nil
-                    if submitting || offer.deadline <= .now { self.offer = nil; status = nil }
+                    if submitting || interrupted != nil || offer.deadline <= .now { self.offer = nil; status = nil }
+                    if let interrupted { message = interrupted }
                     refresh()
                 }
             }
@@ -244,6 +284,10 @@ struct MobilePrompt {
                     message = "No decision sent. Open the request again if it is still waiting."
                     return
                 }
+                monitor?.cancel()
+                await monitor?.value
+                guard generation == g, interrupted == nil, active, interactive, viewingRequests, offer.deadline > .now,
+                      !Task.isCancelled else { return }
                 submitting = true
                 if !deny && remember && epoch == historyEpoch {
                     unconfirmed.removeAll { $0.id == offer.ticket }
@@ -254,7 +298,7 @@ struct MobilePrompt {
                 guard generation == g else { return }
                 if r.status != .sent {
                     unconfirmed.removeAll { $0.id == offer.ticket }
-                    message = "Request no longer available."
+                    message = Self.noLongerPending
                 }
             } catch {
                 guard generation == g else { return }
