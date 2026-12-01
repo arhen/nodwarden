@@ -5,7 +5,7 @@ import SwiftUI
 /// `compare` carries the text in the code field: sample text in snapshots, and always empty
 /// when live. The Mac never fills it in from the device that answered.
 enum MobileStep {
-    case devices, relay, scan(Invitation, large: Bool = false), compare(String), paired
+    case devices, setup, relay, scan(Invitation, large: Bool = false), compare(String), paired
 }
 
 struct ApproverPane: View {
@@ -27,6 +27,10 @@ private struct MobileDeviceList: View {
     @State private var savedDevice: Int?
     @State private var name = ""
     @State private var adding = false
+    @State private var setup = false
+    @State private var configuring = false
+    @State private var verified: URL?
+    @State private var needsLoginApproval = false
     @State private var largeQR = false
     @State private var relay = ""
     @State private var choices: [URL]?
@@ -40,6 +44,7 @@ private struct MobileDeviceList: View {
     private var step: MobileStep {
         if let preview { return preview }
         if let invite = host.invitation { return host.awaitingCode ? .compare("") : .scan(invite, large: largeQR) }
+        if setup { return .setup }
         if adding { return .relay }
         return peers.devices.isEmpty ? .devices : .paired
     }
@@ -51,7 +56,7 @@ private struct MobileDeviceList: View {
                 SectionLabel(text: peers.devices.isEmpty ? "Paired devices" : "Paired devices · \(peers.devices.count)/\(MobilePeers.limit)") {
                     if peers.devices.count < MobilePeers.limit {
                         AddLink(title: "Add device") {
-                            editing = nil; choices = nil; relay = ""; editingRelay = false; error = nil; adding = true
+                            editing = nil; choices = nil; relay = ""; verified = nil; editingRelay = false; error = nil; adding = true
                         }.disabled(prompt != nil || editing != nil)
                     }
                 }
@@ -84,7 +89,47 @@ private struct MobileDeviceList: View {
                     .id(core.promptEpoch)
                     Text("Pairings end when NodWarden quits.").padding(.horizontal, 4)
                 }
+                Button("Set up private relay on this Mac…", action: showSetup)
+                    .buttonStyle(.plain).disabled(prompt != nil || editing != nil)
+                if verified != nil { Text("Private relay verified.").foregroundStyle(.secondary) }
                 if let error { Text(error).foregroundStyle(.orange) }
+            case .setup:
+                SectionLabel(text: "Private relay") { EmptyView() }
+                Card {
+                    VStack(alignment: .leading, spacing: 10) {
+                        heading("network", "Set up private relay on this Mac",
+                                "Start the relay at login and use private Tailscale HTTPS. Both devices must use the same tailnet. This does not pair a device or enable public access.")
+                        if let error { Text(error).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                        if needsLoginApproval {
+                            Button("Open Login Items", action: LoginItem.openSystemSettings)
+                        }
+                        HStack {
+                            Button("Cancel", action: cancel).buttonStyle(Pill(.quiet))
+                            Spacer()
+                            if configuring { ProgressView().controlSize(.small).accessibilityLabel("Checking private relay") }
+                            else {
+                                AllowButton(waiting: prompt != nil, filled: false, label: "Set up relay", height: 36) {
+                                    authenticate("set up a private mobile relay that starts at login") { configuring = true }
+                                }.disabled(prompt != nil)
+                            }
+                        }
+                    }.padding(12)
+                }
+                .task(id: configuring) {
+                    guard configuring, preview == nil else { return }
+                    do {
+                        let origin = try await RelaySetup.configure()
+                        try Task.checkCancellation()
+                        verified = origin; choices = [origin]; relay = origin.absoluteString
+                        editingRelay = false; adding = peers.devices.count < MobilePeers.limit
+                        setup = false; configuring = false
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        needsLoginApproval = (error as? RelaySetup.Issue) == .approval
+                        self.error = (error as? RelaySetup.Issue)?.localizedDescription ?? "Relay setup didn’t finish. Check Login Items and Tailscale, then retry."
+                        configuring = false
+                    }
+                }
             case .relay:
                 SectionLabel(text: "Add a device") {
                     Button("Cancel", action: cancel).buttonStyle(.plain)
@@ -97,7 +142,7 @@ private struct MobileDeviceList: View {
                                 qrButton
                             }
                         } else if !relay.isEmpty {
-                            heading("antenna.radiowaves.left.and.right", choices?.isEmpty == true ? "Last paired relay" : "Relay found", relay)
+                            heading("antenna.radiowaves.left.and.right", verified?.absoluteString == relay ? "Private relay verified" : choices?.isEmpty == true ? "Last paired relay" : "Relay found", relay)
                             HStack {
                                 Button("Change") {
                                     error = nil
@@ -113,6 +158,9 @@ private struct MobileDeviceList: View {
                                 Button(url.absoluteString) { relay = url.absoluteString }
                             }
                             Button("Enter relay address manually") { editingRelay = true }
+                        }
+                        if choices?.isEmpty == true {
+                            Button("Set up private relay on this Mac…", action: showSetup)
                         }
                         if let error { Text(error).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                     }.padding(12).disabled(prompt != nil)
@@ -287,8 +335,13 @@ private struct MobileDeviceList: View {
         }
     }
 
+    private func showSetup() {
+        error = nil; verified = nil; needsLoginApproval = false; setup = true
+    }
+
     private func cancel() {
         prompt?.invalidate(); prompt = nil
+        setup = false; configuring = false; verified = nil; needsLoginApproval = false
         adding = false; error = nil; entered = ""; editing = nil; name = ""
         if !host.paired { host.stop() }
     }

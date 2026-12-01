@@ -38,34 +38,47 @@ enum RelayDiscovery {
     }
 
     static func detect() async -> [URL] {
-        await Task.detached(priority: .utility) {
-            let exe = URL(fileURLWithPath: "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
-            var code: SecStaticCode?, requirement: SecRequirement?
-            // App Store builds are signed by Apple; standalone builds use Tailscale’s Developer ID.
-            let rule = #"anchor apple generic and identifier "io.tailscale.ipn.macos" and (certificate leaf[field.1.2.840.113635.100.6.1.9] exists or (certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "W5364U7YZB"))"#
-            guard SecStaticCodeCreateWithPath(exe as CFURL, [], &code) == errSecSuccess, let code,
-                  SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess, let requirement,
-                  SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess else { return [] }
+        guard let data = try? await tailscale(["serve", "status", "--json"]) else { return [] }
+        return origins(data)
+    }
+
+    static func tailscale(_ args: [String]) async throws -> Data {
+        let exe = URL(fileURLWithPath: "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+        var code: SecStaticCode?, requirement: SecRequirement?
+        // App Store builds are signed by Apple; standalone builds use Tailscale’s Developer ID.
+        let rule = #"anchor apple generic and identifier "io.tailscale.ipn.macos" and (certificate leaf[field.1.2.840.113635.100.6.1.9] exists or (certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "W5364U7YZB"))"#
+        guard SecStaticCodeCreateWithPath(exe as CFURL, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess, let requirement,
+              SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess else { throw RelaySetup.Issue.tailscale }
+        return try await command(exe.path, args)
+    }
+
+    static func command(_ path: String, _ args: [String], allowed: Set<Int32> = [0]) async throws -> Data {
+        try Task.checkCancellation()
+        let data = try await Task.detached(priority: .utility) {
             let proc = Process(), pipe = Pipe()
-            proc.executableURL = exe
-            proc.arguments = ["serve", "status", "--json"]
+            proc.executableURL = URL(fileURLWithPath: path)
+            proc.arguments = args
             proc.environment = ["TAILSCALE_BE_CLI": "1", "HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin"]
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = pipe
             proc.standardError = FileHandle.nullDevice
-            guard (try? proc.run()) != nil else { return [] }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 3) { if proc.isRunning { proc.terminate() } }
+            try proc.run()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 8) { if proc.isRunning { proc.terminate() } }
             var data = Data()
-            while let chunk = try? pipe.fileHandleForReading.read(upToCount: 16_384), !chunk.isEmpty {
+            while let chunk = try pipe.fileHandleForReading.read(upToCount: 16_384), !chunk.isEmpty {
                 guard data.count + chunk.count <= 1_048_576 else {
                     pipe.fileHandleForReading.closeFile()
                     if proc.isRunning { proc.terminate() }
-                    return []
+                    throw RelaySetup.Issue.command
                 }
                 data.append(chunk)
             }
             proc.waitUntilExit()
-            return proc.terminationStatus == 0 ? origins(data) : []
+            guard proc.terminationReason == .exit, allowed.contains(proc.terminationStatus) else { throw RelaySetup.Issue.command }
+            return data
         }.value
+        try Task.checkCancellation()
+        return data
     }
 }

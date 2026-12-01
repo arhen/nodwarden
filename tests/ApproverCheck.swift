@@ -22,6 +22,7 @@ import Foundation
         """#
         precondition(RelayDiscovery.origins(Data(serve.utf8)).map(\.absoluteString) == ["https://mac.example", "https://mac.example:8443"])
         precondition(RelayDiscovery.origins(Data("not JSON".utf8)).isEmpty)
+        try checkRelaySetup()
         var prompt = MobilePrompt()
         let a = ApprovalOffer(ticket: UUID(), mac: "Mac", kind: "login", title: "Example", detail: "Read", requester: "Test", deadline: .now.addingTimeInterval(60))
         let b = ApprovalOffer(ticket: UUID(), mac: "Mac", kind: "login", title: "Next", detail: "Read", requester: "Test", deadline: a.deadline)
@@ -318,6 +319,32 @@ import Foundation
         precondition(ApprovalOffer.display("abc", limit: 2) == "ab…" && ApprovalOffer.display("a\tb", limit: 2) == "a…")
         print("Passed: manual biometric retry, paste routing, v2 invitations, typed-code pairing, mismatch and contention resets, "
               + "signed durations, history origin, receipts, lock, replay, late delivery and display text.")
+    }
+
+    private static func checkRelaySetup() throws {
+        let host = "mac.example", port = "8443", site = host + ":" + port
+        let base: [String: Any] = ["TCP": [port: ["HTTPS": true]],
+                                   "Web": [site: ["Handlers": ["/": ["Proxy": "http://127.0.0.1:8736"]]]]]
+        func plan(_ object: [String: Any], host: String = "mac.example") throws -> URL? {
+            try RelaySetup.existingRoute(JSONSerialization.data(withJSONObject: object), host: host)
+        }
+        let empty = try plan([:]), ready = try plan(base)
+        precondition(empty == nil && ready?.absoluteString == "https://mac.example:8443")
+        for extra: [String: Any] in [
+            ["AllowFunnel": [site: true]], ["AllowFunnel": ["other.example:443": true]],
+            ["Foreground": ["session": base]], ["Services": ["other": [:]]],
+            ["TCP": [port: ["HTTPS": true], "80": ["HTTP": true]]],
+            ["Web": [site: ["Handlers": ["/": ["Proxy":"http://localhost:8222"]]]]],
+            ["Web": [site: ["Handlers": ["/": ["Proxy":"http://localhost:8736"], "/v2": ["Text":"other"]]]]]
+        ] {
+            do { _ = try plan(base.merging(extra) { _, new in new }); preconditionFailure("accepted unmanaged configuration") }
+            catch RelaySetup.Issue.conflict {}
+        }
+        do { _ = try plan(base, host: "different.example"); preconditionFailure("accepted a foreign origin") }
+        catch RelaySetup.Issue.conflict {}
+        do { _ = try RelaySetup.existingRoute(Data("bad".utf8), host: host); preconditionFailure("invalid config interpreted as empty") }
+        catch RelaySetup.Issue.conflict {}
+        print("Passed: empty and persistent private Serve plans; reject public, foreground, foreign and conflicting routes.")
     }
 
     @MainActor private static func checkMultipleApprovers() throws {

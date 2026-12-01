@@ -77,7 +77,9 @@ Turn off Bitwarden Desktop's own SSH agent so only one agent holds your keys.
 
 ### Approve from an iPhone or iPad
 
-**NodWarden Mobile** is an optional, foreground-only companion for iOS/iPadOS 17+. [Build the app and set up the private HTTPS relay](mobile/README.md). With the Mac awake and NodWarden unlocked:
+**NodWarden Mobile** is an optional, foreground-only companion for iOS/iPadOS 17+. [Build the app and set up the private HTTPS relay](mobile/README.md). For a relay on this Mac, install Tailscale and connect both devices to the same tailnet. In **⚙ → Mobile → Set up private relay on this Mac**, confirm with Mac Touch ID. NodWarden registers the bundled relay as a login item, sets up private HTTPS, and checks the connection before offering the pairing QR. Nothing is registered just by opening the tab. You can still use a separately managed HTTPS relay.
+
+With the Mac awake and NodWarden unlocked:
 
 1. **Pair each device separately (up to four per Mac app session).** In the Mac notch, open **⚙ → Mobile → Add device**. Select the private relay, choose **Show pairing QR**, and confirm with Mac Touch ID. On the iPhone or iPad, scan the QR and confirm the relay address. Type the **five groups shown on the mobile device** into the Mac and confirm there with Touch ID. Repeat **Add device** with a fresh QR for the next iPhone or iPad. Open the device’s **⋯** menu to **Rename** or **Disconnect** it; neither changes the other pairings. Labels are local to this Mac session. An Agent Access token does not pair an approver.
 2. **Make a request.** Leave **Requests** open on the mobile device. For example, run `git commit -S` with the NodWarden SSH socket configured. The notch and the paired device show the same pending request. If an existing Git signing window covers it, no new approval is needed.
@@ -213,7 +215,7 @@ same commit as `aac` 0.11.0. It uses the same `~/.access-protocol` pairing files
 
   NodWarden tries official `bw` first, then `bwbio`.
 - [`aac`](https://github.com/bitwarden/agent-access) 0.11.0 on the agent side, paired with a reusable PSK.
-- Rust and Xcode command line tools to build.
+- Rust, Go (for the bundled mobile relay), and Xcode command line tools to build. End users of a built Mac app do not need Go.
 
 For the optional companion, see the [mobile build and relay instructions](mobile/README.md). The [interactive walkthrough](docs/approver-preview.html) uses fictional requests, not a real vault.
 
