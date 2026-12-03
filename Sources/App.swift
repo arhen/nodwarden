@@ -71,12 +71,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: screenLocked)
         DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main, using: screenLocked)
         // Fast user switching: someone else now has the screen and this session runs on behind it.
-        // Switching users ends mobile enrollment as well as local approvals.
+        // Suspend mobile listeners while another user's session is active.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.core.lock()
             MainActor.assumeIsolated {
                 MobilePeers.shared.stop()
             }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if let self { MobilePeers.shared.restore(core: self.core) } }
+        }
+        if (CGSessionCopyCurrentDictionary() as NSDictionary?)?[kCGSessionOnConsoleKey] as? Bool == true {
+            MobilePeers.shared.restore(core: core)
         }
         startIdleLock()
         signal(SIGTERM, SIG_IGN)

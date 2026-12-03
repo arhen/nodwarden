@@ -2,27 +2,70 @@ import CryptoKit
 import Foundation
 
 @MainActor final class MobilePeers: ObservableObject {
-    static let shared = MobilePeers()
+    static let shared = MobilePeers(store: PairingStore.appGroup.map(PairingStore.init))
     static let limit = 4
     @Published private(set) var devices: [ApproverHost] = []
     @Published private(set) var draft = ApproverHost()
-    private var nextNumber = 1
+    let store: PairingStore?
+    @Published private(set) var storageError: String?
+    private(set) var loaded = false
+
+    init(store: PairingStore? = nil) { self.store = store }
+
+    func restore(core: Core) {
+        guard !loaded, let store else { return }
+        do {
+            let records = try store.load()
+            let restored = try Self.restore(records, core: core)
+            for host in restored { host.enrollment = store }
+            devices = restored
+            loaded = true
+            storageError = nil
+        } catch { storageError = "Cannot load paired devices. Unlock this Mac and retry." }
+    }
+
+    static func restore(_ records: [SavedPeer], core: Core) throws -> [ApproverHost] {
+        guard records.count <= limit, Set(records.map(\.number)).count == records.count,
+              Set(records.map(\.bearer)).count == records.count else { throw LinkError.invalid }
+        let materials = try records.map { try $0.material() }
+        return zip(records, materials).map { record, material in
+            let host = ApproverHost()
+            host.resume(record, key: material.0, invite: material.1, core: core)
+            return host
+        }
+    }
 
     func start(relay: URL, core: Core) throws {
-        guard devices.count < Self.limit, draft.invitation == nil else { throw LinkError.unavailable }
+        guard (store == nil || loaded), devices.count < Self.limit, draft.invitation == nil else { throw LinkError.unavailable }
         try draft.start(relay: relay, core: core)
     }
 
     func pair(_ host: ApproverHost, invitation: Invitation, code: String) -> Bool {
         guard host === draft, host.invitation == invitation, devices.count < Self.limit, host.confirm(code) else { return false }
-        host.number = nextNumber
-        nextNumber += 1
+        host.number = (1...Self.limit).first { n in !devices.contains { $0.number == n } }!
+        if let store {
+            guard host.supportsResume else {
+                host.stop()
+                storageError = "Update NodWarden Mobile before pairing a remembered device."
+                return false
+            }
+            do {
+                let record = try host.record()
+                try store.save(record, new: true)
+                host.enrollment = store
+            } catch {
+                host.stop()
+                storageError = "Pairing was not saved. Unlock this Mac and pair again."
+                return false
+            }
+        }
+        storageError = nil
         devices.append(host)
         draft = ApproverHost()
         return true
     }
 
-    static func validName(_ input: String) -> String? {
+    nonisolated static func validName(_ input: String) -> String? {
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.unicodeScalars.count <= 40, ApprovalOffer.display(name, limit: 40) == name else { return nil }
         return name
@@ -30,12 +73,25 @@ import Foundation
 
     func rename(_ host: ApproverHost, to input: String) -> Bool {
         guard devices.contains(where: { $0 === host }), let name = Self.validName(input) else { return false }
+        if let store {
+            do {
+                var record = try host.record()
+                record.label = name
+                try store.save(record, new: false)
+            } catch { storageError = "Name was not saved. Unlock this Mac and retry."; return false }
+        }
+        storageError = nil
         host.label = name
         return true
     }
 
     func disconnect(_ host: ApproverHost) {
         guard devices.contains(where: { $0 === host }) else { return }
+        if let store {
+            do { try store.remove(host.record()) }
+            catch { storageError = "Device is still paired. Unlock this Mac and retry disconnect."; return }
+        }
+        storageError = nil
         host.stop()
         devices.removeAll { $0 === host }
     }
@@ -44,10 +100,10 @@ import Foundation
         draft.stop()
         for host in devices { host.stop() }
         devices.removeAll()
+        loaded = false
     }
 }
 
-/// Trust belongs to this running Mac app, not a user-writable preferences file.
 @MainActor final class ApproverHost: ObservableObject {
     /// Why an invitation ended without pairing.
     enum Failure: Equatable { case expired, mismatch, contention }
@@ -70,20 +126,45 @@ import Foundation
     private let hostName = Host.current().localizedName ?? "Mac"
     private var validUntil = Date.distantPast
 
+    private var transport: (Curve25519.KeyAgreement.PrivateKey, Data)?
+    fileprivate private(set) var supportsResume = false
+    private var restoredSession: UUID?
+    fileprivate var enrollment: PairingStore?
+
+    func record() throws -> SavedPeer {
+        guard paired, let invitation, let transport, let candidate else { throw LinkError.invalid }
+        return SavedPeer(number: number, label: label, relay: invitation.relay, hostKey: transport.0.rawRepresentation,
+                         bearer: transport.1, device: candidate.device, signing: candidate.signing)
+    }
+
+    fileprivate func resume(_ record: SavedPeer, key: Curve25519.KeyAgreement.PrivateKey, invite: Invitation, core: Core) {
+        number = record.number
+        label = record.label
+        candidate = (record.device, record.signing, "")
+        paired = true
+        restoredSession = UUID()
+        listen(invite, key: key, bearer: record.bearer, core: core)
+    }
+
     func start(relay: URL, core: Core) throws {
         stop()
         let key = Curve25519.KeyAgreement.PrivateKey()
-        // The relay credential is random and unrelated to `key`, which never leaves this process.
+        // The relay credential is random and unrelated to `key`, which never goes to the relay.
         let secret = RoomSecret()
         let invite = try Invitation(relay: relay, host: key.publicKey.rawRepresentation, roomID: secret.room)
         validUntil = Date().addingTimeInterval(120)
+        listen(invite, key: key, bearer: secret.bearer, core: core)
+    }
+
+    private func listen(_ invite: Invitation, key: Curve25519.KeyAgreement.PrivateKey, bearer: Data, core: Core) {
+        transport = (key, bearer)
         invitation = invite
         listener = Task {
             var failures = 0, unreadable = 0
             while !Task.isCancelled {
                 if !paired && Date() >= validUntil { end(.expired); return }
                 do {
-                    let (data, http) = try await RelayHTTP.exchange(invite.room.appendingPathComponent("next"), bearer: secret.bearer)
+                    let (data, http) = try await RelayHTTP.exchange(invite.room.appendingPathComponent("next"), bearer: bearer)
                     try Task.checkCancellation()
                     if !reachable { reachable = true }
                     failures = 0
@@ -97,24 +178,24 @@ import Foundation
                         // Not from a holder of this invitation, or damaged. Hand the room back
                         // at once rather than block it until the caller times out, then slow down.
                         unreadable = min(unreadable + 1, 4)
-                        _ = try? await RelayHTTP.exchange(invite.room.appendingPathComponent(id), bearer: secret.bearer, method: "DELETE")
+                        _ = try? await RelayHTTP.exchange(invite.room.appendingPathComponent(id), bearer: bearer, method: "DELETE")
                         try? await Task.sleep(for: .milliseconds(125 << unreadable))
                         continue
                     }
                     if paired && candidate?.device != cipher.device || call.sequence == 0 || (candidate?.device == cipher.device && call.sequence <= lastSequence) {
-                        _ = try? await RelayHTTP.exchange(invite.room.appendingPathComponent(id), bearer: secret.bearer, method: "DELETE")
+                        _ = try? await RelayHTTP.exchange(invite.room.appendingPathComponent(id), bearer: bearer, method: "DELETE")
                         continue
                     }
                     unreadable = 0
                     let reply = answer(call, cipher: cipher, core: core)
-                    if candidate?.device == cipher.device { lastSequence = call.sequence }
+                    if candidate?.device == cipher.device && (restoredSession == nil || restoredSession == call.hostSession) { lastSequence = call.sequence }
                     let body = try cipher.reply(reply)
                     if failure == .contention {
                         // end() cancelled this listener; deliver its final refusal outside that task.
-                        Task { _ = try? await RelayHTTP.exchange(invite.room.appendingPathComponent(id), body: body, bearer: secret.bearer) }
+                        Task { _ = try? await RelayHTTP.exchange(invite.room.appendingPathComponent(id), body: body, bearer: bearer) }
                         return
                     }
-                    _ = try await RelayHTTP.exchange(invite.room.appendingPathComponent(id), body: body, bearer: secret.bearer)
+                    _ = try await RelayHTTP.exchange(invite.room.appendingPathComponent(id), body: body, bearer: bearer)
                 } catch LinkError.exchangeGone {
                     continue
                 } catch {
@@ -145,6 +226,10 @@ import Foundation
         listener = nil
         invitation = nil
         lastSequence = 0
+        supportsResume = false
+        transport = nil
+        restoredSession = nil
+        enrollment = nil
         candidate = nil
         awaitingCode = false
         ticket = nil
@@ -161,10 +246,19 @@ import Foundation
 
     func answer(_ call: DeviceCall, cipher: LinkCipher, core: Core, now: Date = .now) -> HostReply {
         let known = candidate?.device == cipher.device && candidate?.signing == call.signingKey
+        if paired && known, let enrollment,
+           invitation.map({ enrollment.contains(number: number, room: $0.roomID) }) != true {
+            ticket = nil
+            return HostReply(nonce: call.nonce, status: .refused)
+        }
+        if let restoredSession, paired && known && call.hostSession != restoredSession {
+            // No previous-session packet may see a request, advance sequencing or submit a decision.
+            return HostReply(nonce: call.nonce, status: .handled, hostSession: restoredSession)
+        }
         let authenticated = paired && known
         func reply(_ status: HostReply.Status, _ bytes: Data? = nil) -> HostReply {
             let receipts = authenticated ? call.awaitingReceipts?.prefix(32).filter { submittedTickets.contains($0) && core.approvedMobileTickets.contains($0) } : nil
-            return HostReply(nonce: call.nonce, status: status, offer: bytes, approvedTickets: receipts)
+            return HostReply(nonce: call.nonce, status: status, offer: bytes, approvedTickets: receipts, hostSession: authenticated ? restoredSession : nil)
         }
         let key = try? P256.Signing.PublicKey(x963Representation: call.signingKey)
         if !paired {
@@ -172,6 +266,7 @@ import Foundation
             if candidate == nil {
                 guard key != nil else { return reply(.refused) }
                 candidate = (cipher.device, call.signingKey, cipher.comparison(call.signingKey))
+                supportsResume = call.supportsResume == true
                 awaitingCode = true
                 return reply(.pairing)
             }
@@ -198,7 +293,7 @@ import Foundation
             // at the moment of use, and the ticket is spent on first use.
             guard let t = ticket, t.request == r, id == t.offer.ticket, t.offer.deadline > now else { return reply(.handled) }
             if let minutes = call.minutes {
-                guard !call.deny, eligible, t.offer.allowsWindow == true, ApprovalOffer.durations.contains(minutes) else { return reply(.refused) }
+                guard !call.deny, eligible, t.offer.permits(minutes) else { return reply(.refused) }
             }
             if !call.deny {
                 guard let raw = call.signature, let sig = try? P256.Signing.ECDSASignature(derRepresentation: raw),
@@ -222,7 +317,7 @@ import Foundation
                                       detail: ApprovalOffer.display(r.detail, limit: 200),
                                       requester: ApprovalOffer.display(r.ssh?.via.map { "a program on \($0)" } ?? r.device, limit: 64),
                                       deadline: min(r.arrived.addingTimeInterval(r.timeout), now.addingTimeInterval(ApprovalOffer.maxLifetime)),
-                                      allowsWindow: eligible)
+                                      allowsWindow: eligible, allowsDay: eligible)
             guard let bytes = try? JSONEncoder().encode(offer), bytes.count < 8_000 else { return reply(.refused) }
             ticket = (r, offer, bytes)
         }

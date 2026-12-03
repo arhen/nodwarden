@@ -194,7 +194,7 @@ struct SettingsPage: View {
                            info: "Off: screen locking ends Allow windows but leaves the vault in memory. Idle and sleep locks still apply.")
                 }
                 section("Requests") {
-                    toggle("Offer “Allow for N minutes”", $s.offerWindows, id: "offerWindows",
+                    toggle("Offer timed approvals", $s.offerWindows, id: "offerWindows",
                            info: "Off: every SSH login and git signature asks, and open windows end now.")
                     RowDivider()
                     toggle("Start Touch ID by itself", $s.autoTouchID, id: "autoTouchID",

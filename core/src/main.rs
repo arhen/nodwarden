@@ -92,8 +92,6 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(110);
 /// Retrying the sync while the vault server can't be reached: first wait, and the most.
 const SYNC_RETRY_FIRST: Duration = Duration::from_secs(30);
 const SYNC_RETRY_MAX: Duration = Duration::from_secs(300);
-/// Upper bound for an "Allow N minutes" window; the UI offers 5–60.
-const MAX_ALLOW_MINUTES: u32 = 60;
 /// Requests a single device may have waiting at once (#14).
 const MAX_PENDING_PER_DEVICE: usize = 3;
 /// The longest query a device may send. It becomes an argument of `bw` and a line in the history.
@@ -1079,8 +1077,11 @@ impl Core {
             Cmd::Agents => emit_agents(&self.files).await,
             Cmd::Decide { id, decision, minutes, mobile } => {
                 let approve = matches!(decision.as_str(), "approve" | "approve_for");
-                let window = (decision == "approve_for")
-                    .then(|| Duration::from_secs(u64::from(minutes.unwrap_or(10).clamp(1, MAX_ALLOW_MINUTES)) * 60));
+                let window = if decision == "approve_for" {
+                    let m = minutes.unwrap_or(10);
+                    if !matches!(m, 1..=60 | 1440) { return; }
+                    Some(Duration::from_secs(u64::from(m) * 60))
+                } else { None };
                 if let Some((ask, deadline)) = self.ssh_pending.remove(&id) {
                     if deadline <= Instant::now() || ask.reply.is_closed() || self.session.is_none() {
                         let _ = ask.reply.send(false);
@@ -2006,8 +2007,12 @@ mod tests {
         let (a, rx) = ask(false);
         core.on_ssh_ask(a).await;
         let id = *core.ssh_pending.keys().next().expect("a card");
-        core.on_cmd(Cmd::Decide { id, decision: "approve_for".into(), minutes: Some(5), mobile: None }).await;
+        core.on_cmd(Cmd::Decide { id, decision: "approve_for".into(), minutes: Some(1441), mobile: None }).await;
+        assert!(core.ssh_pending.contains_key(&id));
+        core.on_cmd(Cmd::Decide { id, decision: "approve_for".into(), minutes: Some(1440), mobile: None }).await;
         assert!(rx.await.unwrap());
+        let total = core.ssh_state.lock().await.windows()[0]["total"].as_u64().unwrap();
+        assert!((86_399..=86_400).contains(&total));
         assert!(ssh_agent::window_open(&core.ssh_state, &ask(true).0).await);
 
         // ...and there is none when the program that asked went away before the answer.

@@ -5,7 +5,7 @@ import Foundation
 
 extension ApprovalOffer {
     func biometricReason(minutes: Int?, masked: Bool) -> String {
-        let scope = minutes.map { "for \($0) minutes without asking again" } ?? "this time only"
+        let scope = minutes.map { "for \(ApprovalOffer.durationText($0)) without asking again" } ?? "this time only"
         if masked { return "Allow this request \(scope)? Request details are hidden." }
         return "Allow \(scope)? \(kind): \(title). Requested by \(requester) on \(mac). \(detail)"
     }
@@ -48,7 +48,7 @@ struct DeviceIdentity: Codable {
         guard offer.safeToDisplay, offer.deadline > .now else { throw LinkError.invalid }
         context.localizedFallbackTitle = ""
         if let minutes {
-            guard offer.allowsWindow == true, ApprovalOffer.durations.contains(minutes) else { throw LinkError.invalid }
+            guard offer.permits(minutes) else { throw LinkError.invalid }
         }
         let reason = offer.biometricReason(minutes: minutes, masked: masked)
         guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason),

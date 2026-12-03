@@ -463,11 +463,11 @@ struct IslandView: View {
                         Button { cancelPrompt(); approve(r, minutes: minutes) } label: {
                             HStack(spacing: 4) {
                                 Text("Allow")
-                                Text("\(minutes)m").contentTransition(.numericText(value: Double(minutes)))
+                                Text(minutes == 1440 ? "1d" : "\(minutes)m").contentTransition(.numericText(value: Double(minutes)))
                             }
                         }
                             .buttonStyle(Pill(.quiet, flat: true))
-                            .accessibilityLabel("Allow for \(minutes) minutes")
+                            .accessibilityLabel("Allow for \(ApprovalOffer.durationText(minutes))")
                         Button {
                             let steps = ApprovalOffer.durations
                             withAnimation(springSwap) {
@@ -528,7 +528,7 @@ struct IslandView: View {
     func duration(_ m: Int?) -> String {
         guard let m else { return ", this time only" }
         let until = Date().addingTimeInterval(Double(m) * 60).formatted(date: .omitted, time: .shortened)
-        return " for the next \(m) minutes (until \(until)), without asking again"
+        return " for the next \(ApprovalOffer.durationText(m)) (until \(until)), without asking again"
     }
 
     /// `auto` is the prompt that starts by itself when a request appears; anything else is a click.

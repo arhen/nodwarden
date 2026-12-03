@@ -133,7 +133,7 @@ struct ApproverView: View {
                             case .requests:
                                 if let offer = inbox.offer {
                                     RequestCard(offer: offer, busy: inbox.busy, masked: maskRequests,
-                                                minutes: offerWindows && offer.allowsWindow == true ? windowMinutes : nil) {
+                                                minutes: offerWindows && offer.permits(windowMinutes) ? windowMinutes : nil) {
                                         decide(offer, $0, $1)
                                     }.id(offer.ticket).disabled(!inbox.canDecide)
                                 } else { companionCard }
@@ -175,7 +175,7 @@ struct ApproverView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(verbatim: maskHistory && revealed != row.id ? ApprovalOffer.masked(row.title) : row.title)
                                     .font(.headline).privacySensitive()
-                                Text(row.kind + " · " + (row.minutes.map { "\($0) min" } ?? "Once"))
+                                Text(row.kind + " · " + (row.minutes.map(ApprovalOffer.durationText) ?? "Once"))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -210,7 +210,7 @@ struct ApproverView: View {
                 if offerWindows {
                     LabeledContent("Allow duration") {
                         Picker("Allow duration", selection: $windowMinutes) {
-                            ForEach(ApprovalOffer.durations, id: \.self) { Text("\($0) min").tag($0) }
+                            ForEach(ApprovalOffer.durations, id: \.self) { Text(ApprovalOffer.durationText($0)).tag($0) }
                         }.labelsHidden().tint(.white).frame(minHeight: 44)
                     }
                 }
@@ -232,7 +232,7 @@ struct ApproverView: View {
             if inbox.keyUnavailable { return ("lock", "Pairing unavailable", "Retry after unlocking, or forget the old pairing in Connection options.") }
             if invitation != nil { return ("network", "Connect to this relay?", "Compare this address with the one you entered on your Mac.") }
             if inbox.device == nil { return ("ipad.and.iphone", "Pair your Mac", "In the Mac notch, choose Mobile → Add device, then scan the code here.") }
-            if inbox.offline && inbox.status != .pairing { return ("wifi.slash", "Mac unreachable", "Keep your Mac awake and NodWarden running. If it restarted, forget this Mac and pair again.") }
+            if inbox.offline && inbox.status != .pairing { return ("wifi.slash", "Mac unreachable", "Keep your Mac awake and check the private relay. Check the Mac’s paired devices before pairing again.") }
             switch inbox.status {
             case .pairing: return ("number", "Confirm on your Mac", "Enter all five groups in the Mac notch, then confirm there with Touch ID.")
             case .review: return ("exclamationmark.shield", "Review on your Mac", "This request is expired or its details can’t be displayed safely.")

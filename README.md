@@ -56,7 +56,7 @@ type into that terminal can approve for you.
   touch can't release two things. The fingerprint fills red
   as it's released. Cancel the prompt and the request stays open; click **Allow** to bring Touch ID
   back. **Allow 10m** auto-approves the same device and item for a window
-  you choose (5–60 min). **Deny**, or no answer within 110 s, refuses the request.
+  you choose (5, 10, 30 or 60 minutes, or 1 day). A day means up to 24 hours, not past a lock, restart or **End all**. **Deny**, or no answer within 110 s, refuses the request.
 - The secret goes into the environment of the agent's child process only. It never reaches
   stdout, so it stays out of the model's context.
 
@@ -81,7 +81,7 @@ Turn off Bitwarden Desktop's own SSH agent so only one agent holds your keys.
 
 With the Mac awake and NodWarden unlocked:
 
-1. **Pair each device separately (up to four per Mac app session).** In the Mac notch, open **⚙ → Mobile → Add device**. Select the private relay, choose **Show pairing QR**, and confirm with Mac Touch ID. On the iPhone or iPad, scan the QR and confirm the relay address. Type the **five groups shown on the mobile device** into the Mac and confirm there with Touch ID. Repeat **Add device** with a fresh QR for the next iPhone or iPad. Open the device’s **⋯** menu to **Rename** or **Disconnect** it; neither changes the other pairings. Labels are local to this Mac session. An Agent Access token does not pair an approver.
+1. **Pair each device separately (up to four per Mac).** In the Mac notch, open **⚙ → Mobile → Add device**. Select the private relay, choose **Show pairing QR**, and confirm with Mac Touch ID. On the iPhone or iPad, scan the QR and confirm the relay address. Type the **five groups shown on the mobile device** into the Mac and confirm there with Touch ID. Repeat **Add device** with a fresh QR for the next iPhone or iPad. Open the device’s **⋯** menu to **Rename** or **Disconnect** it; neither changes the other pairings. The [Keychain-enabled Mac build](mobile/README.md#remember-devices-on-the-mac) remembers devices and labels after relaunch. The ad-hoc build pairs for this session only. An Agent Access token does not pair an approver.
 2. **Make a request.** Leave **Requests** open on the mobile device. For example, run `git commit -S` with the NodWarden SSH socket configured. The notch and the paired device show the same pending request. If an existing Git signing window covers it, no new approval is needed.
 3. **Approve or deny.** With **Start biometrics automatically** on, an eligible new request can open Touch ID after two seconds on screen. This approves **once only**. If **Hide names in requests** is on, automatic prompting also needs the separate **Start Touch ID with names hidden** opt-in; the biometric sheet then shows scope, not request details. Cancel to review and retry manually. Face ID and timed approvals require a tap. **Deny request** needs no biometric.
 4. **If two devices answer, the first valid decision at the Mac wins.** Opening the request or starting Touch ID does not reserve it. An Allow and a Deny cannot both take effect. Other open devices drop the card on their next check and dismiss a pending biometric prompt. A device that was closed does not wake or replay a finished request; it fetches whatever is pending when reopened.
@@ -96,7 +96,7 @@ With the Mac awake and NodWarden unlocked:
   </picture>
 </p>
 
-**“Mac unreachable”?** Check the network before forgetting the pairing. For Tailscale Serve, connect both devices to the same tailnet and check that the private HTTPS route still forwards to the running relay; the local relay can be healthy while the route is gone. Restore the **same address** and use **Requests → ⋯ → Check now**. USB installation does not provide network access. If NodWarden **quit or restarted** on the Mac, its in-memory pairing is gone: forget the old Mac on mobile and scan a fresh QR. There is no background wake or lock-screen approval.
+**“Mac unreachable”?** Check the network before forgetting the pairing. For Tailscale Serve, connect both devices to the same tailnet and check that the private HTTPS route still forwards to the running relay; the local relay can be healthy while the route is gone. Restore the **same address** and use **Requests → ⋯ → Check now**. USB installation does not provide network access. After a Mac app restart, check **⚙ → Mobile**. A remembered device reconnects with the updated mobile app; vault unlock is still separate. A session-only device needs a fresh QR. There is no background wake or lock-screen approval.
 
 ## How it works
 
@@ -260,7 +260,7 @@ quits. Hosts, item names and usernames there and in the Allow list are hidden un
 click them, so a screenshot or screen recording of the notch doesn't show them.
 
 **Settings.** ⚙ → Settings: hiding hosts and names (in lists, and optionally in requests), keeping
-history, idle lock (Never to 1 hour), locking on sleep, offering Allow-for-N-minutes, starting Touch ID
+history, idle lock (Never to 1 hour), locking on sleep, offering timed approvals, starting Touch ID
 by itself, the sound, opening the panel on hover, working from the offline copy, and opening at login. No setting can skip Touch
 ID: at most it hides more or asks more often.
 

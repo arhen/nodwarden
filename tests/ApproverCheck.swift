@@ -8,6 +8,7 @@ import Foundation
     @MainActor static func main() throws {
         try MacPrivacyCheck.run()
         try checkMultipleApprovers()
+        try checkRestoredPeer()
         checkPaste()
         let serve = #"""
         {"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true},"8080":{"HTTP":true}},
@@ -55,6 +56,7 @@ import Foundation
         precondition(hidden.begin(displayed: a, current: a, automatic: true, touchID: true, masked: true, allowMaskedAutomatic: true))
         precondition(!hidden.begin(displayed: a, current: a, automatic: true, touchID: true, masked: true, allowMaskedAutomatic: true))
         precondition(a.biometricReason(minutes: nil, masked: true) == "Allow this request this time only? Request details are hidden.")
+        precondition(a.biometricReason(minutes: 1440, masked: true) == "Allow this request for 1 day without asking again? Request details are hidden.")
         precondition(a.biometricReason(minutes: 5, masked: true) == "Allow this request for 5 minutes without asking again? Request details are hidden.")
         precondition(a.safeToDisplay)
         let unsafeOffer = ApprovalOffer(ticket: a.ticket, mac: a.mac, kind: a.kind, title: "X\u{202e}Y", detail: a.detail, requester: a.requester, deadline: a.deadline)
@@ -238,7 +240,9 @@ import Foundation
         precondition(answer(choice).status == .refused, "a once signature cannot open a window")
         choice.signature = try signer.signature(for: ApprovalOffer.signingBytes(current, minutes: 5)).derRepresentation
         precondition(answer(choice).status == .refused, "duration cannot be changed")
-        choice.minutes = 5
+        choice.minutes = 1440
+        precondition(answer(choice).status == .refused, "a short-window signature cannot grant a day")
+        choice.signature = try signer.signature(for: ApprovalOffer.signingBytes(current, minutes: 1440)).derRepresentation
         precondition(answer(choice).status == .sent)
         precondition(answer(choice).status == .handled)
         var lookup = poll
@@ -423,6 +427,55 @@ import Foundation
         peers.stop()
         precondition(peers.devices.isEmpty && call(b).status == .refused)
         print("Passed: independent pairings, rename, limit, disconnect, Mac/mobile and mobile/mobile races, stale prompts, reopen and private receipts.")
+    }
+
+    @MainActor private static func checkRestoredPeer() throws {
+        let peers = MobilePeers(), core = Core(), signing = P256.Signing.PrivateKey()
+        try peers.start(relay: URL(string: "https://example.invalid")!, core: core)
+        let host = peers.draft, invitation = host.invitation!
+        let phone = try LinkCipher(Curve25519.KeyAgreement.PrivateKey(), peer: invitation.host, isHost: false)
+        var poll = DeviceCall(nonce: UUID(), signingKey: signing.publicKey.x963Representation, supportsResume: true)
+        precondition(host.answer(poll, cipher: phone, core: core).status == .pairing)
+        precondition(peers.pair(host, invitation: invitation, code: phone.comparison(poll.signingKey)))
+        precondition(peers.rename(host, to: "Phone"))
+        let record = try host.record(), stored = try JSONEncoder().encode(record)
+        peers.stop()
+        func launch() throws -> ApproverHost {
+            try MobilePeers.restore([JSONDecoder().decode(SavedPeer.self, from: stored)], core: core)[0]
+        }
+        let first = try launch(), cipher = try LinkCipher(record.material().0, peer: record.device, isHost: true)
+        let restoredCall = try cipher.readCall(phone.call(poll))
+        let challenge = try phone.readReply(cipher.reply(first.answer(restoredCall, cipher: cipher, core: core)), nonce: poll.nonce)
+        precondition(first.invitation == invitation)
+        precondition(challenge.hostSession != nil && challenge.offer == nil && first.label == "Phone")
+        poll.hostSession = challenge.hostSession
+        core.state = .unlocked
+        core.queue = [CredRequest(id: 1, title: "Fixture", detail: "", device: "", arrived: .now, timeout: 60)]
+        let bytes = first.answer(poll, cipher: cipher, core: core).offer!
+        let staleID = try JSONDecoder().decode(ApprovalOffer.self, from: bytes).ticket
+        var decision = poll
+        decision.ticket = staleID
+        decision.signature = try signing.signature(for: ApprovalOffer.signingBytes(bytes)).derRepresentation
+        let invite = first.invitation
+        first.stop()
+        let second = try launch()
+        defer { second.stop() }
+        precondition(second.invitation == invite && second.number == record.number && second.paired && !second.awaitingCode)
+        let restart = second.answer(decision, cipher: cipher, core: core)
+        precondition(restart.hostSession != nil && restart.hostSession != poll.hostSession && restart.offer == nil && core.submitted == nil)
+        poll.hostSession = restart.hostSession
+        core.state = .locked
+        precondition(second.answer(poll, cipher: cipher, core: core).status == .locked)
+        core.state = .unlocked
+        let fresh = second.answer(poll, cipher: cipher, core: core).offer!
+        precondition(bytes != fresh)
+        decision.hostSession = poll.hostSession
+        precondition(second.answer(decision, cipher: cipher, core: core).status == .handled && core.submitted == nil)
+        let impostor = DeviceCall(nonce: UUID(), signingKey: P256.Signing.PrivateKey().publicKey.x963Representation, hostSession: poll.hostSession)
+        precondition(second.answer(impostor, cipher: cipher, core: core).status == .refused)
+        do { _ = try MobilePeers.restore([record, record], core: core); preconditionFailure("duplicate peers restored") }
+        catch LinkError.invalid {}
+        print("Passed: remembered room, keys and label; fresh session, locked vault, rejected stale decisions and wrong signer.")
     }
 
     @MainActor private static func checkPaste() {

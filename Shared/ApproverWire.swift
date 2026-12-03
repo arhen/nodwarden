@@ -88,7 +88,12 @@ struct ApprovalOffer: Codable, Equatable {
     let deadline: Date
 
     var allowsWindow: Bool?
-    static let durations = [5, 10, 30, 60]
+    var allowsDay: Bool?
+    func permits(_ minutes: Int) -> Bool {
+        allowsWindow == true && Self.durations.contains(minutes) && (minutes != 1440 || allowsDay == true)
+    }
+    static let durations = [5, 10, 30, 60, 1440]
+    static func durationText(_ minutes: Int) -> String { minutes == 1440 ? "1 day" : "\(minutes) minutes" }
     /// No offer, and so no signed decision, stays usable longer than this after it is issued.
     static let maxLifetime: TimeInterval = 120
 
@@ -130,6 +135,8 @@ struct DeviceCall: Codable {
     var minutes: Int?
     var awaitingReceipts: [UUID]?
     var sequence: UInt64 = 0
+    var supportsResume: Bool?
+    var hostSession: UUID?
 }
 
 struct HostReply: Codable {
@@ -138,6 +145,7 @@ struct HostReply: Codable {
     var status: Status
     var offer: Data?
     var approvedTickets: [UUID]?
+    var hostSession: UUID?
 }
 
 // The QR pins the host key. The Mac pins both device keys after the owner types the code the

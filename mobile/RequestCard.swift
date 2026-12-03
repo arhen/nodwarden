@@ -46,7 +46,7 @@ struct RequestCard: View {
                     }.buttonStyle(Pill(.primary, height: 46))
                     if let minutes {
                         Button { if ready { decide(false, minutes) } } label: {
-                            Text("Allow for \(minutes) minutes").frame(maxWidth: .infinity)
+                            Text("Allow for \(ApprovalOffer.durationText(minutes))").frame(maxWidth: .infinity)
                         }.buttonStyle(Pill(.quiet, height: 46))
                     }
                     Button(role: .destructive) { decide(true, nil) } label: {

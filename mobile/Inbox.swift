@@ -85,6 +85,7 @@ struct MobilePrompt {
     private var active = false
     private var interactive = false
     private var sequence: UInt64 = 0
+    private var hostSession: UUID?
 
     func interrupt() { prompt.observed(nil) }
 
@@ -221,7 +222,7 @@ struct MobilePrompt {
             guard !deny, minutes == nil else { return }
         }
         if let minutes {
-            guard !deny, offer.allowsWindow == true, ApprovalOffer.durations.contains(minutes) else { return }
+            guard !deny, offer.permits(minutes) else { return }
         }
         let ctx = LAContext()
         let touch = automatic && ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) && ctx.biometryType == .touchID
@@ -314,6 +315,8 @@ struct MobilePrompt {
         sequence = max(sequence + 1, UInt64(max(0, Date().timeIntervalSince1970) * 1_000_000))
         var call = call
         call.sequence = sequence
+        call.supportsResume = true
+        call.hostSession = hostSession
         let url = identity.invitation.room.appendingPathComponent("call")
         let body = try cipher.call(call)
         let data: Data
@@ -324,6 +327,9 @@ struct MobilePrompt {
             guard active, call.ticket == nil || (interactive && viewingRequests) else { throw CancellationError() }
             (data, _) = try await RelayHTTP.exchange(url, body: body)
         }
-        return try cipher.readReply(data, nonce: call.nonce)
+        let reply = try cipher.readReply(data, nonce: call.nonce)
+        try Task.checkCancellation()
+        hostSession = reply.hostSession
+        return reply
     }
 }

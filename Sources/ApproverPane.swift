@@ -57,13 +57,13 @@ private struct MobileDeviceList: View {
                     if peers.devices.count < MobilePeers.limit {
                         AddLink(title: "Add device") {
                             editing = nil; choices = nil; relay = ""; verified = nil; editingRelay = false; error = nil; adding = true
-                        }.disabled(prompt != nil || editing != nil)
+                        }.disabled(prompt != nil || editing != nil || (peers.store != nil && !peers.loaded))
                     }
                 }
                 if peers.devices.isEmpty {
                     Card {
-                        Row(symbol: "ipad.and.iphone", title: "No device paired",
-                            sub: "Approve requests from an iPhone or iPad") { EmptyView() }
+                        Row(symbol: "ipad.and.iphone", title: peers.storageError != nil && !peers.loaded ? "Devices unavailable" : "No device paired",
+                            sub: peers.store == nil ? "Session only · pair again after restarting" : "Remembered on this Mac after restarting") { EmptyView() }
                     }
                 } else {
                     Card {
@@ -87,7 +87,11 @@ private struct MobileDeviceList: View {
                         }.disabled(prompt != nil)
                     }
                     .id(core.promptEpoch)
-                    Text("Pairings end when NodWarden quits.").padding(.horizontal, 4)
+                    Text(peers.store == nil ? "Session only · this build cannot save pairings." : "Remembered on this Mac until disconnected.").padding(.horizontal, 4)
+                }
+                if let issue = peers.storageError {
+                    Text(issue).foregroundStyle(.orange)
+                    if !peers.loaded { Button("Retry loading devices") { peers.restore(core: core) } }
                 }
                 Button("Set up private relay on this Mac…", action: showSetup)
                     .buttonStyle(.plain).disabled(prompt != nil || editing != nil)
@@ -280,7 +284,7 @@ private struct MobileDeviceList: View {
             if peers.pair(host, invitation: invite, code: code) {
                 lastRelay = invite.relay.absoluteString
                 adding = false; entered = ""; error = nil
-            }
+            } else if let issue = peers.storageError { error = issue; adding = false }
         }
     }
 
@@ -311,7 +315,7 @@ private struct MobileDeviceList: View {
             if peers.rename(editing, to: proposed) {
                 savedDevice = editing.number
                 endRename()
-            } else { error = "Device is no longer paired." }
+            } else { error = peers.storageError ?? "Device is no longer paired." }
         }
     }
 
