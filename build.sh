@@ -31,7 +31,7 @@ if [[ -n "$profile" || "$identity" != "-" ]]; then
   entitlements=(--entitlements "$stage/keys.plist")
 fi
 if [[ -d "$destination/NodWarden.app" ]]; then
-  codesign -d --entitlements - "$destination/NodWarden.app" > "$stage/previous.plist" 2>/dev/null || :
+  codesign -d --entitlements - --xml "$destination/NodWarden.app" > "$stage/previous.plist" 2>/dev/null || { echo "Cannot inspect installed app signature; refusing to replace it." >&2; exit 1; }
   previous=$(/usr/libexec/PlistBuddy -c 'Print :com.apple.application-identifier' "$stage/previous.plist" 2>/dev/null) || previous=""
   if [[ -n "$previous" && "$previous" != "${appid:-}" ]]; then
     echo "Refusing to replace a Keychain-enabled app with a different identity. Stage in NODWARDEN_APP_DIR instead." >&2
